@@ -1,0 +1,68 @@
+# Configuration
+
+Tout se règle dans **Paramètres** ; ce document détaille les options et les variables d’environnement.
+
+## Clés API
+
+Chaque clé peut être donnée de trois façons. Ordre de priorité : **variable d’environnement**, puis **clé collée** dans Paramètres, puis **fichier**.
+
+| Moyen | Où est la clé | Quand l’utiliser |
+|---|---|---|
+| Variable d’environnement | dans l’environnement du serveur | PC partagé, scripts, rien sur le disque de l’app |
+| Fichier `.txt` (chemin dans Paramètres) | dans ton fichier, lu par le serveur | clés déjà rangées dans tes documents |
+| Clé collée dans Paramètres | `data/settings.json`, en clair, sur ton PC | le plus simple sur ton propre ordinateur |
+
+Le fichier peut contenir la clé seule (`sk-…`), une ligne `api_key = "sk-…"` ou un JSON `{ "key": "sk-…" }`. Dans tous les cas la clé est lue par le serveur local et **jamais envoyée au navigateur** : l’interface n’affiche que ses 4 derniers caractères, et les messages d’erreur sont nettoyés de tout ce qui ressemble à une clé.
+
+| Variable | Usage |
+|---|---|
+| `FKM_GOODAPI_IMAGE_KEY` | GoodAPI — jeton images |
+| `FKM_GOODAPI_TEXT_KEY` | GoodAPI — jeton texte (Améliorer, Storyboard, nœuds Texte, **agent**) |
+| `FKM_GOODAPI_VIDEO_KEY` | GoodAPI — jeton vidéo |
+| `FKM_GUAGU_KEY` | Guagu |
+| `FKM_S3_ACCESS_KEY_ID`, `FKM_S3_SECRET_ACCESS_KEY` | stockage privé des références (voir plus bas) |
+
+## Fournisseurs
+
+- **GoodAPI** — passerelle compatible OpenAI (« new-api ») : `/v1/images`, `/v1/chat/completions`, `/v1/videos`. Adresse par défaut `https://api.goodapi.click`, modifiable (une autre passerelle du même type peut fonctionner, sans garantie). Les modèles proposés sont ceux que chacun de tes jetons voit (`/v1/models`) ; les prix viennent de la grille publique de la passerelle. Pour l’agent, le sélecteur montre le prix relatif par token de chaque modèle de chat. Un modèle n’apparaît que si ton jeton appartient au bon groupe (par exemple DeepSeek demande un jeton du groupe « deepseek »).
+- **Guagu** — `https://chen.guagu.cc` : images GPT Image, variantes vidéo Seedance / Wan, envoi officiel des fichiers de référence (`asset://`), estimation gratuite avant commande, commandes idempotentes (pas de double débit en cas de coupure).
+- **Démo** — gratuit, hors ligne, sans clé : images de test, vidéos de test (avec ffmpeg), textes et agent scriptés. Désactivable dans Paramètres.
+
+Les modèles par défaut, le **seuil de confirmation** (en crédits) et le nombre de générations simultanées se règlent dans Paramètres.
+
+## Stockage privé des références (vidéos GoodAPI)
+
+Les modèles vidéo de GoodAPI (Seedance, HappyWan) n’acceptent les images, vidéos et audios de référence que sous forme de **liens HTTPS**. L’application peut les déposer dans **ton propre bucket privé** S3 compatible (Cloudflare R2, AWS S3, Backblaze B2, Wasabi, MinIO…) et transmettre des liens signés temporaires :
+
+1. Crée un bucket **privé** et une clé d’accès limitée à ce bucket.
+2. Paramètres → Stockage privé des références : point d’accès `https://…` (ex. `https://<compte>.r2.cloudflarestorage.com`), région (`auto` pour R2), bucket, style d’URL, préfixe, durée de validité des liens, suppression après usage.
+3. **Tester le stockage** : dépose un petit fichier, le relit par un lien signé, puis le supprime.
+
+Sans stockage configuré, ces modèles restent bloqués (message clair) ; utilise le même moteur chez Guagu, qui reçoit les fichiers directement. Rien n’est jamais publié sur un hébergeur public.
+
+## Agent
+
+Paramètres → Agent : modèle par défaut, nombre maximal d’étapes par demande, confirmation de chaque génération lancée par l’agent, **dossiers du PC autorisés** (un par ligne ; vide = Documents, Images, Vidéos, Téléchargements, Bureau ; les dossiers système, les fichiers cachés et les fichiers de clés sont toujours refusés), ton prénom et ton contexte (facultatifs : l’agent s’adresse à toi et adapte ses propositions). Le **lieu des projets** (section Général) adapte les préréglages « personnes » et « arbres ».
+
+Les **skills** se gèrent dans le panneau Agent (bouton ≡) et sont des fichiers `data/skills/<nom>.md` que tu peux aussi éditer dans un éditeur de texte.
+
+## Serveur
+
+| Option | Effet |
+|---|---|
+| `--port 47800` ou `PORT=47800` | port d’écoute (47700 par défaut ; le suivant libre est pris si besoin) |
+| `--no-open` ou `FKM_NO_OPEN=1` | ne pas ouvrir le navigateur au démarrage |
+| `FKM_DATA=D:\MesDonnees\fkm` | dossier de données (par défaut `data/` à côté de l’app) |
+| `FKM_DEV_ORIGIN=http://localhost:5173` | autorise l’interface de développement Vite |
+
+Le serveur n’écoute que sur `127.0.0.1` : l’application n’est pas accessible depuis le réseau. Un seul serveur à la fois peut utiliser un dossier de données (fichier `data/.lock`) ; relancer le lanceur rouvre simplement l’onglet.
+
+## Données et sauvegarde
+
+`data/` contient : `canvases/` (un fichier par canevas) et `canvases.json` (leur liste), `folders.json`, `files/` (images, vidéos, audios), `assets.json` (index des fichiers), `thumbs/` et `refcache/` (copies allégées, recréables), `jobs.json` (historique des générations), `continuity.json` (fiches), `presets.json` (tes préréglages), `skills/`, `agent/` (conversations), `transport.json` (liens de références temporaires), `trash/` (éléments supprimés) et `settings.json`.
+
+Pour sauvegarder : arrête l’application et copie le dossier `data/`. Pour déménager : copie `data/` dans la nouvelle installation (ou pointe `FKM_DATA` dessus). Ne mets jamais `data/` dans un dépôt Git : il contient tes fichiers et peut contenir tes clés.
+
+## ffmpeg
+
+Facultatif mais recommandé : miniatures des grandes images, outils vidéo, durées des médias, conversion des références vidéo / audio lourdes, vidéos du mode Démo. Sans ffmpeg, l’application fonctionne avec les fichiers d’origine et les outils vidéo sont désactivés.

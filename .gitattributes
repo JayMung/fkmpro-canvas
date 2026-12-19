@@ -1,0 +1,10 @@
+# Same files on every system: shell script with LF, Windows launcher with CRLF, binaries untouched.
+* text=auto
+*.sh text eol=lf
+*.cmd text eol=crlf
+*.png binary
+*.wasm binary
+*.pfb binary
+*.ttf binary
+*.bcmap binary
+*.icc binary

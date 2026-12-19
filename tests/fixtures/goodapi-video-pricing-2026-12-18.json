@@ -1,0 +1,116 @@
+[
+ {
+  "model_name": "seedance-2.5-720p-稳定",
+  "description": "720P 视频（稳定版）。每次成功生成 7 算粒，支持 5–30 秒、最多 30 张参考图、10 段音频和 10 段视频。",
+  "quota_type": 0,
+  "model_price": 0,
+  "billing_expr": "tier(\"base\", 7)",
+  "billing_plugin_variants": [
+   {
+    "plugin_key": "seedance-video",
+    "plugin_name": "Seedance Video",
+    "icon": "Jimeng.Color",
+    "billing_expr": "tier(\"base\", 7)",
+    "billing_mode": "tiered_expr",
+    "billing_usage_schema": {}
+   }
+  ]
+ },
+ {
+  "model_name": "veo-3.1-fast",
+  "description": "异步视频生成，按次计费 $0.58/请求，跨分组同价。使用 POST /v1/videos 创建，GET /v1/videos/{id} 查询，GET /v1/videos/{id}/content 下载。具体支持时长以模型接口返回为准。",
+  "quota_type": 1,
+  "model_price": 0.58
+ },
+ {
+  "model_name": "happywan-720",
+  "description": "720P 视频生成｜5–45 秒整数（不含 10、43 秒）｜最多 29 张参考图、10 段音频、10 段参考视频。每条 8 算粒，另加 0.3 算粒/参考视频秒；服务端测量参考视频总时长后向上取整，无参考视频不加收。任务最终失败全额退回预扣。",
+  "quota_type": 0,
+  "model_price": 0,
+  "billing_plugin_variants": [
+   {
+    "plugin_key": "seedance-video",
+    "plugin_name": "Seedance Video",
+    "icon": "Jimeng.Color",
+    "billing_expr": "tier(\"base\", 8 + u(\"reference_video_seconds\") * 0.3)",
+    "billing_mode": "tiered_expr",
+    "billing_usage_schema": {
+     "reference_video_seconds": {
+      "type": "number",
+      "unit": "second",
+      "description": {
+       "en": "Reference video unit price",
+       "fr": "Tarif unitaire de la vidéo de référence",
+       "ja": "参照動画の単価",
+       "ru": "Цена единицы референсного видео",
+       "vi": "Đơn giá video tham chiếu",
+       "zh": "参考视频单价",
+       "zh-TW": "參考影片單價"
+      }
+     }
+    },
+    "billing_usage_examples": [
+     {
+      "label": "720P · 0s ref",
+      "facts": {
+       "reference_video_seconds": 0
+      }
+     },
+     {
+      "label": "720P · 10s ref",
+      "facts": {
+       "reference_video_seconds": 10
+      }
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "model_name": "veo-3.1",
+  "description": "异步视频生成，按次计费 $0.58/请求，跨分组同价。使用 POST /v1/videos 创建，GET /v1/videos/{id} 查询，GET /v1/videos/{id}/content 下载。具体支持时长以模型接口返回为准。",
+  "quota_type": 1,
+  "model_price": 0.58
+ },
+ {
+  "model_name": "seedance-2.5-720p",
+  "description": "720P 视频。每次成功生成 6 算粒，支持 5–30 秒、最多 30 张参考图、10 段音频和 10 段视频。",
+  "quota_type": 0,
+  "model_price": 0,
+  "billing_expr": "tier(\"base\", 6)",
+  "billing_plugin_variants": [
+   {
+    "plugin_key": "seedance-video",
+    "plugin_name": "Seedance Video",
+    "icon": "Jimeng.Color",
+    "billing_expr": "tier(\"base\", 6)",
+    "billing_mode": "tiered_expr",
+    "billing_usage_schema": {}
+   }
+  ]
+ },
+ {
+  "model_name": "veo-3.1-1080p",
+  "description": "异步视频生成，按次计费 $0.66/请求，跨分组同价。使用 POST /v1/videos 创建，GET /v1/videos/{id} 查询，GET /v1/videos/{id}/content 下载。具体支持时长以模型接口返回为准。",
+  "quota_type": 1,
+  "model_price": 0.66
+ },
+ {
+  "model_name": "omni-flash",
+  "description": "异步视频生成，按次计费 $0.26/请求，跨分组同价。使用 POST /v1/videos 创建，GET /v1/videos/{id} 查询，GET /v1/videos/{id}/content 下载。已实测支持 8 秒，5 秒不支持。",
+  "quota_type": 1,
+  "model_price": 0.26
+ },
+ {
+  "model_name": "veo-3.1-fast-1080p",
+  "description": "异步视频生成，按次计费 $0.66/请求，跨分组同价。使用 POST /v1/videos 创建，GET /v1/videos/{id} 查询，GET /v1/videos/{id}/content 下载。具体支持时长以模型接口返回为准。",
+  "quota_type": 1,
+  "model_price": 0.66
+ },
+ {
+  "model_name": "veo-3.1-lite",
+  "description": "异步视频生成，按次计费 $0.58/请求，跨分组同价。使用 POST /v1/videos 创建，GET /v1/videos/{id} 查询，GET /v1/videos/{id}/content 下载。具体支持时长以模型接口返回为准。",
+  "quota_type": 1,
+  "model_price": 0.58
+ }
+]

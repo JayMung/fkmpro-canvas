@@ -1,0 +1,177 @@
+{
+ "code": 0,
+ "message": "success",
+ "data": [
+  {
+   "model": "seedance414",
+   "name": "2.6Flash · 720p · 30/10/10 · 50参",
+   "description": "即梦API直连 · Seedance 2.6 Flash· 固定720p· 按次计费· 4-30秒 · 比例16:9/9:16/1:1/4:3/3:4 · 30图/10视频/10音频 · 参考视频必须携带参考图· 提示词上限 15000 字符",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 4.9,
+   "producible": 99966
+  },
+  {
+   "model": "seedance276",
+   "name": "2.5 · 480p · 30/10/0 · 优先",
+   "description": "参考音频综合 <= 30s 30图 10音频 0视频 时长 4-30s",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 4.9,
+   "producible": 9985
+  },
+  {
+   "model": "seedance413",
+   "name": "2.5 · 480p · 30/10/0 · 备",
+   "description": "即梦API直连·反官链·Seedance 2.5· 固定480p· 按次计费· 4-30秒 · 比例16:9/9:16/1:1/4:3/3:4 · 30图/0视频/10音频 ·不支持参考视频·提示词上限 14700 字符",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 5.1,
+   "producible": 99966
+  },
+  {
+   "model": "seedance402",
+   "name": "2.5 · 720p · 30/10/10 · 超时看👇",
+   "description": "生成超时的 一般是素材卡审了 请重试或换价目投放 720p、5–30 秒（画幅 16:9/9:16/1:1/4:3/3:4/21:9/auto），最多 30 张图片、10 个视频、10 个音频参考。",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 5.3,
+   "producible": 99922
+  },
+  {
+   "model": "seedance406",
+   "name": "2.5 · 720p · 30/10/10 · 优先",
+   "description": "Seedance2.5-满血。5-30 秒默认 30，固定 720p，30 图 10 视频 10 音频。",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 5.5,
+   "producible": 99998
+  },
+  {
+   "model": "seedance349",
+   "name": "2.5 · 720p · 30/10/10 · 效果好",
+   "description": "按次计费720p，4–30秒，30图/10视频/10音频。但三类合计最多30个；参考视频≤15秒。参考音视频。单个须为 2–30 秒，合计不得超过 30 秒。",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 6.6,
+   "producible": 9747
+  },
+  {
+   "model": "seedance321",
+   "name": "2.5 · 720p · 30/10/0 · 次",
+   "description": "满血 seedance-2.5-720p 30图10音频0视频 自由时长，按次计费 原生过真人脸 原生720p分辨率",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 7.4,
+   "producible": 9985
+  },
+  {
+   "model": "seedance405",
+   "name": "2.5 · 720p · 30/10/0 · 效果好",
+   "description": "Seedance 2.5，720p，支持4–30秒；最多30张参考图、10段参考音频，不支持视频参考。",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 7.4,
+   "producible": 9964
+  },
+  {
+   "model": "seedance124",
+   "name": "2.5 · 720p · 30/10/0 · 稳定",
+   "description": "2.5 满血图生视频, 720p, 4-30 秒按次收费, 最多 30 张参考图, 10音频",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 10.9,
+   "producible": 9989
+  },
+  {
+   "model": "seedance171",
+   "name": "2.5 · 480p · 30/10/0 · 稳定",
+   "description": "2.5 480p, 4-30 秒, 最多 30 图 / 10音频 / 0 视频",
+   "resolution": "480p",
+   "type": "image_to_video",
+   "credit_cost": 0.33,
+   "producible": 9985
+  },
+  {
+   "model": "seedance293",
+   "name": "2.5 · 480p · 30/10/0 · 稳定",
+   "description": "全参稳定 30图10音频0视频，4-30秒，不卡脸，按秒计费，支持全比例 限字10000",
+   "resolution": "480p",
+   "type": "image_to_video",
+   "credit_cost": 0.33,
+   "producible": 99779
+  },
+  {
+   "model": "seedance204",
+   "name": "2.5 · 720p · 30/10/0 · 稳定",
+   "description": "不支持参考视频 seedance-2.5-720p 30图0视频10音频 原生过真人脸 按秒计费4s-30s 自由时长",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 0.41,
+   "producible": 9985
+  },
+  {
+   "model": "seedance407",
+   "name": "2.6 · 720p · 30/10/10 · 即梦",
+   "description": "Seedance 720P 输入视频计费 30图 10视频 10音频 时长4—30秒 参考视频时长不超过输出时长",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 0.4,
+   "producible": 99903
+  },
+  {
+   "model": "seedance411",
+   "name": "2.5Flash · 720p · 10/5/5 · 优先",
+   "description": "seedance-2.5flsh 10图5视频10音频 原生过真人脸 按次计费 自由时长",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 3.8,
+   "producible": 9985
+  },
+  {
+   "model": "seedance410",
+   "name": "2.5Flash · 720p · 10/5/5 · 即梦",
+   "description": "即梦，参考不另外收费。视频生成模型，按次计费，720P 画质；输出时长支持 4–30 秒整数，画幅支持 16:9、9:16、1:1、4:3、3:4、21:9 。最多 10 张参考图片、5 段参考视频与 5 段参考音频",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 3.8,
+   "producible": 99998
+  },
+  {
+   "model": "seedance412",
+   "name": "2.5Flash · 720p · 10/5/5 · 秒",
+   "description": "seedance-2.5快速版 10图5视频10音频 原生过真人脸 按秒计费 自由时长，参考视频额外计费",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 0.22,
+   "producible": 9985
+  },
+  {
+   "model": "seedance386",
+   "name": "2.0 · 720p · 9/3/0",
+   "description": "2.0模型 参考9图片、3音频、0视频，720P，原生过真人；可生成4-15秒，速度很快，平均生成时间4-10分钟，一直稳定；比例：9:16、16:9、1:1、4:3；15000字。",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 3,
+   "producible": 99903
+  },
+  {
+   "model": "seedance408",
+   "name": "wan4 · 720p · 50/10/0 · 20秒",
+   "description": "720p 2–20秒；最多60个参考素材（50张图片、10个音频、0个视频），支持16:9、9:16、1:1、4:3、3:4、21:9。",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 3.3,
+   "producible": 9964
+  },
+  {
+   "model": "seedance403",
+   "name": "wan4 · 720p · 50/10/10",
+   "description": "限字14700 阿里 wan4 happywan 720p 原生过真人脸，最多支持 50 张参考图， 10 个参考视频，单条时长 2–45 秒，10 段参考音频，单段时长 2–45 秒，总时长上限为 45 秒（支持 WAV/MP3）按秒计费，自由时长。",
+   "resolution": "720p",
+   "type": "image_to_video",
+   "credit_cost": 0.26,
+   "producible": 9985
+  }
+ ]
+}

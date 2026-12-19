@@ -1,0 +1,315 @@
+#!/usr/bin/env node
+// FKMPro Canvas — local server: serves the app (dist/), the JSON API and the generated files.
+// Start: node server.mjs [--port 47700] [--no-open]
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
+import { pipeline } from 'node:stream';
+import { APP_DIR, DATA_DIR, publicSettings, patchSettings } from './server/settings.mjs';
+import * as store from './server/store.mjs';
+import { getCatalog, invalidateCatalog, PROVIDERS } from './server/catalog.mjs';
+import { createJob, listJobs, resumeJobs, shutdownJobs, publicAsset, assist, retryCheck, estimateCost, previewJob } from './server/jobs.mjs';
+import { sweepTransport, testStorage, transportStats, ensureDuration } from './server/transport.mjs';
+import { deriveAsset } from './server/derive.mjs';
+import * as agent from './server/agent.mjs';
+import * as skills from './server/skills.mjs';
+import { HttpError, MIME_BY_EXT, dirSizeAsync, scrub, isSafeId } from './server/util.mjs';
+import { hasFfmpeg, initFfmpeg, ensureThumb, needsThumb, deriveMedia, probeMedia } from './server/media.mjs';
+
+const VERSION = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'package.json'), 'utf8')).version;
+const args = process.argv.slice(2);
+const argVal = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const BASE_PORT = Number(argVal('--port') || process.env.PORT || 47700);
+const OPEN = !args.includes('--no-open') && process.env.FKM_NO_OPEN !== '1';
+const DIST = path.join(APP_DIR, 'dist');
+const TOKEN_FILE = path.join(DATA_DIR, '.session-token');
+const TOKEN = (() => { try { const t = fs.readFileSync(TOKEN_FILE, 'utf8').trim(); if (/^[a-f0-9]{48}$/.test(t)) return t; } catch {} const t = crypto.randomBytes(24).toString('hex'); fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(TOKEN_FILE, t); return t; })();
+let PORT = BASE_PORT;
+
+// ---------------------------------------------------------------- helpers
+function send(res, status, body, headers = {}) {
+  const data = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
+  res.writeHead(status, { 'Content-Type': typeof body === 'string' || Buffer.isBuffer(body) ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
+  res.end(data);
+}
+async function readBody(req, limit) {
+  const chunks = []; let n = 0;
+  for await (const c of req) { n += c.length; if (n > limit) throw new HttpError(413, 'Fichier ou requête trop volumineux'); chunks.push(c); }
+  return Buffer.concat(chunks);
+}
+async function readJsonBody(req, limit = 30 * 1024 * 1024) {
+  const buf = await readBody(req, limit);
+  if (!buf.length) return {};
+  try { return JSON.parse(buf.toString('utf8')); } catch { throw new HttpError(400, 'JSON invalide'); }
+}
+const stream = (res, file, opts) => pipeline(fs.createReadStream(file, opts), res, (e) => { if (e && e.code !== 'ERR_STREAM_PREMATURE_CLOSE') console.error('[fichier]', scrub(e.message)); });
+function serveFile(req, res, file, { immutable = false } = {}) {
+  let st; try { st = fs.statSync(file); } catch { return send(res, 404, 'Introuvable'); }
+  if (!st.isFile()) return send(res, 404, 'Introuvable');
+  const ext = path.extname(file).slice(1).toLowerCase();
+  const type = MIME_BY_EXT[ext] || 'application/octet-stream';
+  const base = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache' };
+  const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  if (range && (range[1] || range[2])) {
+    let start = range[1] ? Number(range[1]) : st.size - Number(range[2]);
+    let end = range[1] && range[2] ? Number(range[2]) : st.size - 1;
+    if (start < 0) start = 0; if (end >= st.size) end = st.size - 1;
+    if (start > end) { res.writeHead(416, { 'Content-Range': `bytes */${st.size}` }); return res.end(); }
+    res.writeHead(206, { ...base, 'Content-Range': `bytes ${start}-${end}/${st.size}`, 'Content-Length': end - start + 1 });
+    if (req.method === 'HEAD') return res.end();
+    return stream(res, file, { start, end });
+  }
+  res.writeHead(200, { ...base, 'Content-Length': st.size });
+  if (req.method === 'HEAD') return res.end();
+  stream(res, file);
+}
+const allowedHosts = () => new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
+const allowedOrigins = () => new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`, ...(process.env.FKM_DEV_ORIGIN ? [process.env.FKM_DEV_ORIGIN] : [])]);
+const CSP = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+// ------------------------------------------------------------------ routes
+const routes = [];
+const route = (method, pattern, handler) => routes.push({ method, re: new RegExp(`^${pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), handler });
+
+route('GET', '/api/session', () => ({ token: TOKEN, version: VERSION, dataDir: DATA_DIR, ffmpeg: hasFfmpeg(), app: 'fkmpro-canvas' }));
+route('GET', '/api/catalog', async ({ query }) => getCatalog({ refresh: query.get('refresh') === '1' }));
+route('GET', '/api/balance', async () => ({ guagu: PROVIDERS.guagu.balance ? await PROVIDERS.guagu.balance() : null }));
+// Both balances (credit optimizer). Read server-side with the keys; the browser only gets the amounts.
+route('GET', '/api/balances', async () => {
+  const s = publicSettings().providers;
+  const [guagu, goodapi] = await Promise.all([s.guagu.enabled ? PROVIDERS.guagu.balance().catch(() => null) : null, s.goodapi.enabled && PROVIDERS.goodapi.balance ? PROVIDERS.goodapi.balance().catch(() => null) : null]);
+  return { guagu, goodapi, at: Date.now() };
+});
+route('POST', '/api/storage/test', async () => testStorage());
+route('GET', '/api/transport', () => transportStats());
+route('GET', '/api/settings', () => publicSettings());
+route('PUT', '/api/settings', async ({ body }) => { const r = patchSettings(body); invalidateCatalog(); return r; });
+route('POST', '/api/providers/:name/test', async ({ params }) => {
+  const p = PROVIDERS[params.name]; if (!p) throw new HttpError(404, 'Fournisseur inconnu');
+  try { const r = await p.test(); invalidateCatalog(); return r; } catch (e) { return { ok: false, message: scrub(e.message) }; }
+});
+
+route('GET', '/api/canvases', () => ({
+  canvases: store.listCanvases().map((c) => { let coverUrl = null; try { if (c.cover) coverUrl = publicAsset(store.getAsset(c.cover)).thumbUrl; } catch { /* deleted */ } return { ...c, coverUrl }; }),
+  folders: store.listFolders('canvas'),
+}));
+route('POST', '/api/canvases', ({ body }) => store.createCanvas(body || {}));
+route('GET', '/api/canvases/:id', ({ params }) => store.getCanvas(params.id));
+route('PUT', '/api/canvases/:id', ({ params, body }) => { const d = store.saveCanvas(params.id, body || {}); return { id: d.id, updatedAt: d.updatedAt, name: d.name }; });
+route('PATCH', '/api/canvases/:id', ({ params, body }) => { const d = store.saveCanvas(params.id, { name: body?.name, folderId: body?.folderId }); return { id: d.id, name: d.name, folderId: d.folderId, updatedAt: d.updatedAt }; });
+route('DELETE', '/api/canvases/:id', ({ params }) => { store.deleteCanvas(params.id); return { ok: true }; });
+route('POST', '/api/canvases/:id/duplicate', ({ params }) => { const d = store.duplicateCanvas(params.id); return { id: d.id, name: d.name }; });
+
+route('GET', '/api/folders', ({ query }) => store.listFolders(query.get('scope') || undefined));
+route('POST', '/api/folders', ({ body }) => store.createFolder(body || {}));
+route('PATCH', '/api/folders/:id', ({ params, body }) => store.renameFolder(params.id, body?.name));
+route('DELETE', '/api/folders/:id', ({ params }) => { store.deleteFolder(params.id); return { ok: true }; });
+
+route('GET', '/api/assets', ({ query }) => {
+  const lib = query.get('library');
+  return store.listAssets({ library: lib === '1' ? true : lib === '0' ? false : undefined, canvasId: query.get('canvasId') || undefined, kind: query.get('kind') || undefined }).map(publicAsset);
+});
+route('POST', '/api/assets', async ({ req }) => {
+  const buf = await readBody(req, 400 * 1024 * 1024);
+  if (!buf.length) throw new HttpError(400, 'Fichier vide');
+  let name = ''; try { name = decodeURIComponent(String(req.headers['x-file-name'] || '')); } catch { /* keep empty */ }
+  const a = store.addAsset(buf, { name, origin: 'upload', canvasId: String(req.headers['x-canvas-id'] || '') || null, library: req.headers['x-library'] === '1', category: String(req.headers['x-category'] || 'none') });
+  ensureThumb(a, store.assetPath(a)).catch(() => {});
+  if (a.kind !== 'image') { const info = await probeMedia(store.assetPath(a)).catch(() => null); store.audioOnlyFix(a.id, info); if (info?.duration) store.patchAsset(a.id, { duration: info.duration, ...(info.width && info.hasVideo ? { width: info.width, height: info.height } : {}) }); } // duration known from the start (reference limits)
+  return publicAsset(store.getAsset(a.id));
+});
+route('GET', '/api/assets/:id', ({ params }) => publicAsset(store.getAsset(params.id)));
+route('PATCH', '/api/assets/:id', ({ params, body }) => publicAsset(store.patchAsset(params.id, body || {})));
+// Durations of video / audio files (measured once with ffprobe): the composer checks reference limits with them.
+route('GET', '/api/assets-meta', async ({ query }) => {
+  const ids = String(query.get('ids') || '').split(',').filter(isSafeId).slice(0, 60);
+  const out = [];
+  for (const id of ids) { try { const a = store.getAsset(id); const d = await ensureDuration(a); out.push({ id, kind: a.kind, duration: d, width: a.width, height: a.height }); } catch { out.push({ id, missing: true }); } }
+  return out;
+});
+route('DELETE', '/api/assets/:id', ({ params }) => { store.deleteAsset(params.id); return { ok: true }; });
+
+// Presets: the built-in ones live in the interface; here the user's own presets and the example images.
+// Example media: an image (its light preview) or a video (played on hover in the panel).
+const assetThumb = (id) => { try { return id ? publicAsset(store.getAsset(id)).thumbUrl : null; } catch { return null; } };
+const assetKind = (id) => { try { return id ? store.getAsset(id).kind : null; } catch { return null; } };
+const presetOut = (p) => ({ ...p, imageUrl: assetThumb(p.imageAssetId), imageKind: assetKind(p.imageAssetId) });
+route('GET', '/api/presets', () => {
+  const p = store.listPresets();
+  const covers = {};
+  for (const [k, id] of Object.entries(p.covers)) { const u = assetThumb(id); if (u) covers[k] = { assetId: id, url: u, kind: assetKind(id) }; }
+  return { custom: p.custom.map(presetOut), covers };
+});
+route('POST', '/api/presets', ({ body }) => presetOut(store.createPreset(body || {})));
+route('PATCH', '/api/presets/:id', ({ params, body }) => presetOut(store.updatePreset(params.id, body || {})));
+route('DELETE', '/api/presets/:id', ({ params }) => { store.deletePreset(params.id); return { ok: true }; });
+route('PUT', '/api/presets/covers/:id', ({ params, body }) => { store.setPresetCover(params.id, body?.assetId || null); return { ok: true }; });
+
+route('GET', '/api/jobs', ({ query }) => listJobs({
+  ids: query.get('ids') ? query.get('ids').split(',').filter(isSafeId).slice(0, 200) : undefined,
+  canvasId: query.get('canvasId') || undefined, kind: query.get('kind') || undefined, status: query.get('status') || undefined, limit: Math.min(1000, Number(query.get('limit')) || 300),
+}));
+route('POST', '/api/jobs', async ({ body }) => createJob(body || {}));
+route('POST', '/api/jobs/preview', async ({ body }) => previewJob(body || {}));
+route('POST', '/api/jobs/:id/check', ({ params }) => retryCheck(params.id));
+route('POST', '/api/estimate', async ({ body }) => { const c = await getCatalog(); const m = [...c.image, ...c.video, ...c.text].find((x) => x.id === body?.modelId); return m ? estimateCost(m, body.params || {}) : null; });
+route('POST', '/api/assist', async ({ body }) => assist(body || {}));
+
+// Continuity Lock sheets (characters, sets, light, palette, style, ambience).
+const sheetOut = (sh) => ({ ...sh, imageUrls: sh.images.map((id) => { try { return publicAsset(store.getAsset(id)).thumbUrl; } catch { return null; } }), voiceUrl: (() => { try { return sh.voiceAssetId ? publicAsset(store.getAsset(sh.voiceAssetId)).url : null; } catch { return null; } })() });
+route('GET', '/api/continuity', () => ({ sheets: store.listSheets().map(sheetOut) }));
+route('POST', '/api/continuity', ({ body }) => sheetOut(store.createSheet(body || {})));
+route('PATCH', '/api/continuity/:id', ({ params, body }) => sheetOut(store.updateSheet(params.id, body || {})));
+route('DELETE', '/api/continuity/:id', ({ params }) => { store.deleteSheet(params.id); return { ok: true }; });
+
+// Video tools: frames, segments, audio, mute, soundtrack, assembly (ffmpeg, local, free). Originals untouched.
+route('POST', '/api/media/derive', async ({ body }) => deriveAsset(body || {}));
+// In-app agent (chat with tools). The run is streamed (Server-Sent Events); canvas tools are executed by the
+// open editor, which posts their results back; every generation it launches is confirmed by the user.
+route('GET', '/api/agent/info', async () => { const cat = await getCatalog(); const s = publicSettings(); return { models: agent.agentModels(cat), defaultModel: s.agent.modelId, roots: s.agent.roots, confirmGenerations: s.agent.confirmGenerations }; });
+route('GET', '/api/agent/conversations', () => agent.listConversations());
+route('GET', '/api/agent/conversations/:id', ({ params }) => { const c = agent.getConversation(params.id); return { ...c, skills: c.skills || [], messages: c.messages.map((m) => (m.attachments ? { ...m, attachments: m.attachments.map(({ text, ...t }) => t) } : m)) }; });
+route('PATCH', '/api/agent/conversations/:id', ({ params, body }) => agent.patchConversation(params.id, body || {}));
+route('DELETE', '/api/agent/conversations/:id', ({ params }) => { agent.deleteConversation(params.id); return { ok: true }; });
+route('POST', '/api/agent/runs', async ({ req, res, body }) => { await agent.runAgent(req, res, body || {}); });
+route('POST', '/api/agent/runs/:id/tool-result', ({ params, body }) => agent.submitToolResult(params.id, String(body?.callId || ''), body?.result));
+route('POST', '/api/agent/runs/:id/stop', ({ params }) => agent.stopRun(params.id));
+// Agent skills: Markdown instruction packs in data/skills, tagged "/nom" in the chat.
+route('GET', '/api/skills', () => ({ skills: skills.listSkills() }));
+route('GET', '/api/skills/:slug', ({ params }) => skills.getSkill(params.slug));
+route('POST', '/api/skills', ({ body }) => skills.createSkill(body || {}));
+route('PATCH', '/api/skills/:slug', ({ params, body }) => skills.updateSkill(params.slug, body || {}));
+route('PUT', '/api/skills/:slug/canvases/:canvasId', ({ params, body }) => { if (!isSafeId(params.canvasId)) throw new HttpError(400, 'Canevas invalide'); return skills.linkSkill(params.slug, params.canvasId, body?.on !== false); });
+route('DELETE', '/api/skills/:slug', ({ params }) => { skills.deleteSkill(params.slug); return { ok: true }; });
+let sizeCache = { at: 0, v: null, p: null };
+function storageSize() {
+  if (sizeCache.v && Date.now() - sizeCache.at < 60000) return sizeCache.v;
+  sizeCache.p ||= dirSizeAsync(DATA_DIR).then((v) => { sizeCache = { at: Date.now(), v, p: null }; return v; }, (e) => { sizeCache.p = null; throw e; });
+  return sizeCache.p;
+}
+route('GET', '/api/stats', async () => ({ storage: await storageSize(), canvases: store.listCanvases().length, assets: store.listAssets().length }));
+route('POST', '/api/open-data-folder', () => { if (process.platform === 'win32') spawn('explorer.exe', [DATA_DIR], { detached: true, stdio: 'ignore' }).unref(); return { ok: true }; });
+
+// ------------------------------------------------------------------ server
+const server = http.createServer(async (req, res) => {
+  try {
+    if (!allowedHosts().has(String(req.headers.host || '').toLowerCase())) return send(res, 421, 'Hôte refusé');
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    let p; try { p = decodeURIComponent(url.pathname); } catch { return send(res, 400, 'Adresse invalide'); }
+    if (p.startsWith('/api/')) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        const origin = req.headers.origin;
+        if ((origin && !allowedOrigins().has(origin)) || req.headers['x-fkm-token'] !== TOKEN) return send(res, 403, { error: 'Session expirée — recharge la page (F5).' });
+      }
+      for (const r of routes) {
+        if (r.method !== req.method) continue;
+        const m = r.re.exec(p);
+        if (!m) continue;
+        const ctype = String(req.headers['content-type'] || '');
+        const body = req.method !== 'GET' && !(r.method === 'POST' && p === '/api/assets') && ctype.includes('json') ? await readJsonBody(req) : undefined;
+        const out = await r.handler({ req, res, params: m.groups || {}, query: url.searchParams, body });
+        if (res.headersSent || res.writableEnded) return undefined; // streamed answer (agent)
+        return send(res, 200, out ?? null);
+      }
+      return send(res, 404, { error: 'Route inconnue' });
+    }
+    if (p.startsWith('/thumbs/')) { // light JPEG preview of a big image, created on first request
+      const id = path.basename(p).replace(/\.jpg$/i, '');
+      let a = null; try { a = store.getAsset(id); } catch { return send(res, 404, 'Introuvable'); }
+      const t = await ensureThumb(a, store.assetPath(a)).catch(() => null);
+      return serveFile(req, res, t || store.assetPath(a), { immutable: !!t || !needsThumb(a) }); // a failed thumbnail is retried next time
+    }
+    if (p.startsWith('/files/')) {
+      const name = path.basename(p);
+      if (!/^as_[a-z0-9]+[\w.-]*$/i.test(name)) return send(res, 404, 'Introuvable');
+      return serveFile(req, res, path.join(store.DIRS.files, name), { immutable: true });
+    }
+    // static app
+    const rel = p === '/' ? 'index.html' : p.replace(/^\/+/, '');
+    const file = path.join(DIST, rel);
+    const inside = path.relative(DIST, file);
+    if (inside && !inside.startsWith('..') && !path.isAbsolute(inside) && fs.existsSync(file) && fs.statSync(file).isFile()) {
+      if (rel === 'index.html') res.setHeader('Content-Security-Policy', CSP);
+      return serveFile(req, res, file, { immutable: rel.startsWith('assets/') });
+    }
+    if (!fs.existsSync(path.join(DIST, 'index.html'))) return send(res, 503, 'Interface non construite : lance « npm run build » dans le dossier de l’application.');
+    res.setHeader('Content-Security-Policy', CSP);
+    return serveFile(req, res, path.join(DIST, 'index.html'));
+  } catch (e) {
+    const status = e instanceof HttpError ? e.status : 500;
+    if (status === 500) console.error('[erreur]', scrub(e?.stack || e));
+    if (!res.headersSent) send(res, status, { error: scrub(e?.message || 'Erreur interne') });
+    else res.end();
+  }
+});
+server.requestTimeout = 0; // uploads and long requests
+server.headersTimeout = 60000;
+
+function openBrowser(url) {
+  if (!OPEN) return;
+  const p = process.platform === 'win32' ? spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' }) // opens the default browser
+    : spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' });
+  p.on('error', () => console.log(`  Ouvre ${url} dans ton navigateur.`)); // no desktop (server, WSL…): just say where to go
+  p.unref();
+}
+// Another FKMPro Canvas on this port working on the SAME data folder?
+async function alreadyRunning(port, ms = 1500) {
+  try { const r = await fetch(`http://127.0.0.1:${port}/api/session`, { signal: AbortSignal.timeout(ms) }); const j = await r.json(); return j?.app === 'fkmpro-canvas' && path.resolve(String(j.dataDir || '')) === path.resolve(DATA_DIR); } catch { return false; }
+}
+// One instance per data folder: two servers writing the same JSON files would overwrite each other.
+const LOCK_FILE = path.join(DATA_DIR, '.lock');
+async function checkLock() {
+  let l = null; try { l = JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8')); } catch { return; }
+  if (!l?.pid || l.pid === process.pid) return;
+  let alive = false; try { process.kill(l.pid, 0); alive = true; } catch (e) { alive = e.code === 'EPERM'; }
+  if (!alive) return; // stale lock
+  for (let i = 0; i < 4 && l.port; i++) { // busy (big save, ffmpeg…): give it time to answer
+    if (await alreadyRunning(l.port, 3000)) {
+      console.log(`FKMPro Canvas est déjà ouvert sur ce dossier de données : http://127.0.0.1:${l.port}`);
+      openBrowser(`http://127.0.0.1:${l.port}`); process.exit(0);
+    }
+  }
+  if (isNodeProcess(l.pid)) { // alive, ours, but not answering: never start a second writer on the same files
+    console.error(`Un autre FKMPro Canvas (processus ${l.pid}) utilise déjà ce dossier de données mais ne répond pas. Ferme sa fenêtre puis relance. Rien n’a été démarré, pour ne pas abîmer tes données.`);
+    process.exit(1);
+  }
+}
+// The PID of an old lock may now belong to another program (after a reboot): only a Node process counts.
+function isNodeProcess(pid) {
+  try {
+    if (process.platform === 'win32') return /node/i.test(spawnSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 8000, windowsHide: true }).stdout || '');
+    return /node/i.test(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8'));
+  } catch { return process.platform !== 'win32' && process.platform !== 'linux'; } // unknown (macOS): assume it is ours
+}
+const writeLock = () => { try { fs.writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, port: PORT, at: Date.now() })); } catch { /* optional */ } };
+const dropLock = () => { try { if (JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8')).pid === process.pid) fs.rmSync(LOCK_FILE, { force: true }); } catch { /* gone */ } };
+let attempt = 0;
+server.on('error', async (e) => {
+  if (e.code === 'EADDRINUSE' || e.code === 'EACCES') { // port taken, or reserved by Windows (Hyper-V ranges)
+    if (e.code === 'EADDRINUSE' && await alreadyRunning(PORT)) { console.log(`FKMPro Canvas tourne déjà : http://127.0.0.1:${PORT}`); openBrowser(`http://127.0.0.1:${PORT}`); process.exit(0); }
+    if (++attempt <= 10) { PORT += 1; return server.listen(PORT, '127.0.0.1'); }
+  }
+  console.error('Démarrage impossible :', e.message); process.exit(1);
+});
+server.on('listening', () => {
+  const url = `http://127.0.0.1:${PORT}`;
+  writeLock();
+  console.log(`\n  FKMPro Canvas ${VERSION} — ${url}\n  Données : ${DATA_DIR}\n  (Ferme cette fenêtre pour arrêter l'application.)\n`);
+  resumeJobs();
+  setTimeout(() => sweepTransport({ activeJobIds: listJobs({ status: 'active' }).map((j) => j.id) }).catch(() => {}), 20000);
+  getCatalog().then((c) => console.log(`  Modèles : ${c.image.length} image · ${c.video.length} vidéo · ${c.text.length} texte`)).catch(() => {});
+  openBrowser(url);
+});
+function stop() { shutdownJobs(); try { store.flushAll(); } catch {} dropLock(); process.exit(0); }
+process.on('SIGINT', stop); process.on('SIGTERM', stop); process.on('SIGHUP', stop); process.on('SIGBREAK', stop);
+process.on('exit', dropLock);
+process.on('unhandledRejection', (e) => console.error('[promesse]', scrub(e?.stack || e)));
+// Keep serving: one failed request must not stop running generations (they are saved and resumable anyway).
+process.on('uncaughtException', (e) => { console.error('[erreur inattendue]', scrub(e?.stack || e)); try { store.flushAll(); } catch { /* logged */ } });
+
+await checkLock();
+await initFfmpeg(); // detected once here, never in the middle of a request
+PORT = BASE_PORT;
+server.listen(PORT, '127.0.0.1');

@@ -1,0 +1,38 @@
+{
+  "name": "fkmpro-canvas",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Canevas infini local pour créer images, vidéos et textes avec l’IA (GoodAPI, Guagu, mode Démo gratuit), avec un agent IA, des skills et des références multimodales. Local infinite canvas for AI images, videos and texts.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "ai",
+    "canvas",
+    "image-generation",
+    "video-generation",
+    "seedance",
+    "agent",
+    "react-flow",
+    "local-first"
+  ],
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "start": "node server.mjs",
+    "test": "node --test tests/smoke.test.mjs tests/providers.test.mjs tests/multimodal.test.mjs tests/multimodal-providers.test.mjs tests/agent.test.mjs tests/skills.test.mjs",
+    "setup": "npm install && npm run build"
+  },
+  "dependencies": {
+    "@xyflow/react": "^13.1.0",
+    "lucide-react": "^1.91.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.3.1",
+    "vite": "^8.4.2"
+  }
+}

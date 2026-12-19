@@ -1,0 +1,319 @@
+// Generation jobs: validation, cost estimate, queue with per-kind concurrency, persistence and resume.
+import { getSettings } from './settings.mjs';
+import { PROVIDERS, findModel, getCatalog } from './catalog.mjs';
+import { allJobs, getJob, putJob, addAsset, getAsset, assetUrl, flushAssets } from './store.mjs';
+import { HttpError, newId, uuid, isSafeId, scrub, slug } from './util.mjs';
+import { goodapiImageCaps, goodapiVideoCaps } from './models.mjs';
+import { needsThumb, ensureThumb, referenceBytes } from './media.mjs';
+import { assetPath } from './store.mjs';
+import { storageConfig } from './settings.mjs';
+import { REF_ROLES, TAG_RE, aliasProblem, checkRefs, compilePrompt, citationFormat, orderItems, videoCost } from '../src/shared/multimodal.js';
+import { ensureDuration, toGuaguAssets, toSignedUrls, cleanupJob } from './transport.mjs';
+
+
+const queue = [];
+const running = { image: 0, video: 0, text: 0 };
+const controllers = new Map();
+let shuttingDown = false;
+
+export function publicAsset(a) {
+  return { id: a.id, kind: a.kind, mime: a.mime, name: a.name, url: assetUrl(a), thumbUrl: needsThumb(a) ? `/thumbs/${a.id}.jpg` : assetUrl(a), width: a.width, height: a.height, duration: a.duration, bytes: a.bytes, origin: a.origin, category: a.category, folderId: a.folderId, library: !!a.library, canvasId: a.canvasId, jobId: a.jobId, createdAt: a.createdAt, prompt: a.prompt, model: a.model };
+}
+export function publicJob(j) {
+  const outputs = (j.outputs || []).map((id) => { try { return publicAsset(getAsset(id)); } catch { return { id, missing: true }; } });
+  const { idem, system, ...rest } = j;
+  return { ...rest, outputs };
+}
+
+export function estimateCost(model, params, items = []) {
+  const p = model?.price;
+  if (!p) return null;
+  if (p.per === 'tokens' || p.amount === null || p.amount === undefined) return { amount: null, unit: p.unit || 'cr', label: 'facturé au token' };
+  if (model.kind === 'video') {
+    const v = videoCost(model, params.seconds || 5, items);
+    return { amount: v.amount, unit: p.unit || 'cr', provider: model.provider, ...(v.refSec ? { refVideoSeconds: v.refSec } : {}), ...(v.unknownRefSurcharge && items.some((i) => i.kind === 'video') ? { note: 'les vidéos de référence sont facturées en plus par ce palier (montant non publié)' } : {}) };
+  }
+  let amount = p.amount;
+  if (model.kind === 'image') amount = (p.tiers?.[params.resolution] ?? p.amount) * (params.count || 1);
+  return { amount: Math.round(amount * 1000) / 1000, unit: p.unit || 'cr', provider: model.provider };
+}
+
+// References sent by the interface: asset ids (old screens) or { assetId, role, alias(es), tag(s) }.
+async function resolveItems(raw) {
+  const items = [];
+  for (const r of (Array.isArray(raw) ? raw : []).slice(0, 80)) {
+    const o = typeof r === 'string' ? { assetId: r } : r && typeof r === 'object' ? r : null;
+    if (!o || !isSafeId(o.assetId)) continue;
+    const a = getAsset(o.assetId); // 404 if a reference file was deleted
+    const role = typeof o.role === 'string' && (REF_ROLES[a.kind] || []).some((x) => x.id === o.role) ? o.role : 'auto';
+    const aliases = [...new Set([o.alias, ...(Array.isArray(o.aliases) ? o.aliases : [])].filter((x) => typeof x === 'string' && x && !aliasProblem(x)))];
+    const tags = [...new Set([o.tag, ...(Array.isArray(o.tags) ? o.tags : [])].filter((x) => typeof x === 'string' && TAG_RE.test(x)))];
+    const duration = a.kind === 'image' ? null : await ensureDuration(a).catch(() => null);
+    items.push({ assetId: a.id, kind: a.kind, role, aliases, tags, duration, name: a.name });
+  }
+  return items;
+}
+
+// Everything decided before a video is sent: checks against the model's real capabilities, prompt with the
+// @mentions translated for this provider, cost. Shared by createJob and the free « Aperçu de la requête ».
+async function planVideo(model, input, params, prompt) {
+  const items = await resolveItems(input.refs);
+  const caps = model.caps || {};
+  const chk = checkRefs({ caps, label: model.label, items, seconds: params.seconds, storageReady: !!storageConfig(), strictDurations: true });
+  const comp = compilePrompt(prompt, chk.items, { format: citationFormat(caps) });
+  const errors = [...chk.errors];
+  if (caps.promptMax && comp.prompt.length > caps.promptMax) errors.push(`Prompt trop long pour ${model.label} : ${comp.prompt.length} caractères envoyés (carte des références comprise), ${caps.promptMax} au plus.`);
+  if (caps.requiresImage && !chk.counts.image) errors.push(`${model.label} exige une image de départ : relie un nœud image.`);
+  const warnings = [...chk.warnings, ...(comp.unknown.length ? [`Mention${comp.unknown.length > 1 ? 's' : ''} sans fichier relié : ${comp.unknown.join(', ')} (laissée${comp.unknown.length > 1 ? 's' : ''} telle${comp.unknown.length > 1 ? 's' : ''} quelle${comp.unknown.length > 1 ? 's' : ''}).`] : [])];
+  return { items: comp.ordered, errors, warnings, infos: chk.infos, finalPrompt: comp.prompt, counts: chk.counts, estimate: estimateCost(model, params, comp.ordered), transport: caps.refs?.transport || null, citation: citationFormat(caps) };
+}
+const blocked = (errors) => new HttpError(400, errors.length === 1 ? errors[0] : `Génération bloquée (${errors.length} problèmes) :\n• ${errors.join('\n• ')}`, { errors });
+
+function sanitizeParams(kind, caps, p = {}) {
+  const out = {};
+  if (kind === 'image' || kind === 'video') {
+    out.ratio = caps.ratios?.includes(p.ratio) ? p.ratio : caps.ratios?.[0] || '1:1';
+    out.resolution = caps.resolutions?.includes(p.resolution) ? p.resolution : caps.resolutions?.[0] || '1K';
+  }
+  if (kind === 'image') { const c = Number(p.count) || 1; out.count = (caps.counts || [1]).includes(c) ? c : 1; }
+  if (kind === 'video') {
+    const sec = caps.seconds || { min: 5, max: 10, def: 5 };
+    let s = Math.round(Number(p.seconds) || sec.def);
+    if (sec.options) s = sec.options.includes(s) ? s : sec.def;
+    else { s = Math.max(sec.min, Math.min(sec.max, s)); if (sec.exclude?.includes(s)) s += 1; }
+    out.seconds = s;
+  }
+  return out;
+}
+
+// The same click must never create two jobs, even when its two requests arrive at the same time.
+const inflightRequests = new Map(); // clientRequestId -> pending creation
+export function createJob(input) {
+  const crid = typeof input?.clientRequestId === 'string' ? input.clientRequestId.slice(0, 80) : null;
+  if (!crid) return createJobOnce(input);
+  if (inflightRequests.has(crid)) return inflightRequests.get(crid);
+  const p = createJobOnce(input).finally(() => inflightRequests.delete(crid));
+  inflightRequests.set(crid, p);
+  return p;
+}
+async function createJobOnce(input) {
+  const kind = input?.kind;
+  if (!['image', 'video', 'text'].includes(kind)) throw new HttpError(400, 'Type de génération inconnu');
+  const model = await findModel(String(input.modelId || ''));
+  if (!model) throw new HttpError(400, 'Modèle indisponible — actualise le catalogue ou choisis-en un autre.');
+  if (model.kind !== kind) throw new HttpError(400, `Ce modèle produit du ${model.kind === 'image' ? 'contenu image' : model.kind}, pas du ${kind}.`);
+  if (model.disabled) throw new HttpError(400, 'Ce modèle est en pause chez le fournisseur.');
+  const prompt = String(input.prompt || '').trim();
+  if (!prompt) throw new HttpError(400, 'Écris une consigne (prompt) avant de générer.');
+  if (prompt.length > 20000) throw new HttpError(400, 'Consigne trop longue (20 000 caractères max).');
+  // The same click sent twice (network retry, double submit) must not pay twice.
+  const clientRequestId = typeof input.clientRequestId === 'string' ? input.clientRequestId.slice(0, 80) : null;
+  if (clientRequestId) { const prev = allJobs().find((j) => j.clientRequestId === clientRequestId && Date.now() - j.createdAt < 3600e3); if (prev) return publicJob(prev); }
+  const params = sanitizeParams(kind, model.caps || {}, input.params);
+  let plan = null;
+  if (kind === 'video') {
+    plan = await planVideo(model, input, params, prompt);
+    if (plan.errors.length) throw blocked(plan.errors); // never pay for a generation that would ignore connected references
+  }
+  const refs = plan ? plan.items.map((i) => i.assetId) : [...new Set((Array.isArray(input.refs) ? input.refs : []).map((r) => (typeof r === 'string' ? r : r?.assetId)).filter(isSafeId))].slice(0, 30);
+  const refAssets = refs.map((id) => getAsset(id)); // 404 if a reference file was deleted
+  if (kind !== 'video') {
+    const other = [...new Set(refAssets.filter((a) => a.kind !== 'image').map((a) => (a.kind === 'video' ? 'vidéo' : 'audio')))];
+    if (other.length) throw new HttpError(400, `Les références ${other.join(' et ')} ne servent qu’aux nœuds vidéo : détache-les de ce nœud (seules les images servent de référence ici).`);
+  }
+  const nImg = refAssets.filter((a) => a.kind === 'image').length;
+  if (kind !== 'video' && model.caps?.requiresImage && !nImg) throw new HttpError(400, `${model.label} exige une image de départ : relie un nœud image.`);
+  if (kind === 'text') {
+    if (nImg && !model.caps?.vision) throw new HttpError(400, `${model.label} ne lit pas les images : détache les images reliées ou choisis un autre modèle.`);
+    if (nImg > 6) throw new HttpError(400, `Au plus 6 images peuvent être lues par le modèle texte (${nImg} reliées).`);
+  } else if (kind === 'image') {
+    const max = model.caps?.maxRefs ?? 8;
+    if (nImg > max) throw new HttpError(400, max === 0 ? `${model.label} ne prend pas d’image de référence : détache les images reliées.` : `${model.label} accepte au plus ${max} image${max > 1 ? 's' : ''} de référence (${nImg} reliées) : détaches-en ${nImg - max}.`);
+  }
+  // Fail closed on spending: above the threshold, or a video whose price is unknown, needs an explicit confirmation.
+  const estimate = plan ? plan.estimate : estimateCost(model, params);
+  const unknownPrice = !estimate || estimate.amount === null || estimate.amount === undefined;
+  const threshold = getSettings().confirmAbove ?? 1;
+  const needsConfirm = model.provider !== 'demo' && (unknownPrice ? kind !== 'text' : estimate.amount > 0 && estimate.amount >= threshold);
+  if (needsConfirm && input.confirmed !== true) {
+    throw new HttpError(409, unknownPrice ? `Prix inconnu pour ${model.label} : ${kind === 'video' ? 'une vidéo coûte souvent plusieurs crédits' : 'chaque image est facturée'}. Lancer quand même ?` : `${model.label} — coût estimé ${estimate.amount} cr${estimate.note ? ` (${estimate.note})` : ''}. Lancer ?`);
+  }
+  // The amount the user saw and confirmed: the server's own estimate must not be higher (durations rounded,
+  // reference-video surcharge…). Otherwise ask again with the real amount.
+  const seen = Number(input.confirmedCost);
+  if (input.confirmed === true && model.provider !== 'demo' && !unknownPrice && Number.isFinite(seen) && input.confirmedCost !== null && estimate.amount > seen + Math.max(0.01, seen * 0.02)) {
+    throw new HttpError(409, `${model.label} — le coût réel est ${estimate.amount} cr${estimate.note ? ` (${estimate.note})` : ''}, plus que les ${seen} cr affichés. Lancer quand même ?`);
+  }
+  const job = {
+    id: newId('job'), kind, provider: model.provider, model: model.model, modelId: model.id, modelLabel: model.label,
+    prompt, system: typeof input.system === 'string' && input.system.trim() ? input.system.slice(0, 8000) : kind === 'text' ? SYS.text : undefined, mode: input.mode || undefined,
+    params, refs, ...(plan ? { items: plan.items, finalPrompt: plan.finalPrompt, warnings: plan.warnings.length ? plan.warnings : undefined } : {}), clientRequestId: clientRequestId || undefined, canvasId: isSafeId(input.canvasId) ? input.canvasId : null, nodeId: typeof input.nodeId === 'string' ? input.nodeId.slice(0, 80) : null,
+    status: 'queued', progress: 0, statusText: 'En file d’attente', error: null, outputs: [], text: null,
+    estimate, remoteId: null, idem: uuid(), createdAt: Date.now(),
+  };
+  try { putJob(job, { now: true }); } catch (e) { throw new HttpError(500, `Enregistrement impossible (${scrub(e.message)}) : rien n’a été lancé.`); }
+  queue.push(job.id);
+  pump();
+  return publicJob(job);
+}
+
+function pump() {
+  const conc = getSettings().concurrency;
+  for (let i = 0; i < queue.length;) {
+    const job = getJob(queue[i]);
+    if (!job || job.status !== 'queued') { queue.splice(i, 1); continue; }
+    if (running[job.kind] < (conc[job.kind] || 2)) { queue.splice(i, 1); run(job); } else i++;
+  }
+}
+
+function fallbackModel(job) { // when the catalog is unreachable while resuming a job
+  const caps = job.provider === 'goodapi' ? (job.kind === 'video' ? goodapiVideoCaps(job.model) : goodapiImageCaps(job.model)) : { ratios: ['16:9', '9:16'], resolutions: ['720p'], seconds: { def: 5 } };
+  return { id: job.modelId, provider: job.provider, model: job.model, label: job.modelLabel, kind: job.kind, caps, keyRole: job.kind };
+}
+
+async function run(job) {
+  running[job.kind]++;
+  const ctrl = new AbortController();
+  controllers.set(job.id, ctrl);
+  job.status = 'running'; job.startedAt = job.startedAt || Date.now(); job.statusText = job.remoteId ? 'Reprise du suivi…' : 'Génération…';
+  let interrupted = false;
+  try {
+    // On disk BEFORE anything is sent: after a crash a 'queued' job would be sent (and billed) again.
+    try { putJob(job, { now: true }); } catch (e) { throw new Error(`Écriture sur le disque impossible (${scrub(e.message)}) : génération non lancée.`); }
+    const model = (await findModel(job.modelId).catch(() => null)) || fallbackModel(job);
+    const provider = PROVIDERS[job.provider];
+    if (!provider?.[job.kind]) throw new Error(`${provider?.label || job.provider} ne gère pas ce type de génération.`);
+    const refs = [];
+    if (job.kind !== 'video') { // image / text jobs: images only, loaded now (huge ones as a 2048 px copy)
+      for (const a of job.refs.map((id) => getAsset(id)).filter((x) => x.kind === 'image')) refs.push({ id: a.id, kind: a.kind, name: a.name, ...(await referenceBytes(a, assetPath(a), ctrl.signal)) });
+    }
+    // Videos: references in the order sent, transported the way the provider demands (see transport.mjs).
+    const items = job.kind === 'video' ? orderItems(job.items || job.refs.map((id) => { const a = getAsset(id); return { assetId: id, kind: a.kind, role: 'auto' }; })) : [];
+    const ctx = {
+      signal: ctrl.signal, refs, items, model,
+      update(patch, opts) { Object.assign(job, patch); putJob(job, { now: !!opts?.persist }); },
+      imageBuffer: (it) => { const a = getAsset(it.assetId); return referenceBytes(a, assetPath(a), ctrl.signal); },
+      guaguAssets: (upload) => toGuaguAssets(items, { upload, signal: ctrl.signal, onProgress: (t) => ctx.update({ statusText: t }) }),
+      signedUrls: () => toSignedUrls(items, { jobId: job.id, signal: ctrl.signal, onProgress: (t) => ctx.update({ statusText: t }) }),
+    };
+    if (job.kind === 'text') {
+      job.text = await provider.text(job, ctx);
+    } else {
+      const bufs = await provider[job.kind](job, ctx);
+      const base = slug(job.prompt, 28) || job.kind;
+      const created = bufs.map((buf, i) => addAsset(buf, { name: `${base}-${i + 1}`, origin: 'generated', canvasId: job.canvasId, jobId: job.id, prompt: job.prompt, model: job.modelLabel }));
+      job.outputs = created.map((a) => a.id);
+      flushAssets(); // the index lists the new files before the job says 'done'
+      for (const a of created) ensureThumb(a, assetPath(a)).catch(() => {}); // ready before the UI asks
+    }
+    job.status = 'done'; job.progress = 100; job.statusText = '';
+  } catch (e) {
+    if (shuttingDown && ctrl.signal.aborted) { interrupted = true; return; }
+    job.status = 'error'; job.statusText = ''; job.error = scrub(e?.message || String(e)).slice(0, 600);
+  } finally {
+    controllers.delete(job.id);
+    running[job.kind]--;
+    if (!interrupted) {
+      const mayRun = job.status === 'error' && job.remoteId && !job.remoteFinal; // tracking stopped, the provider task may still need its references
+      if (job.kind === 'video' && !job.keepRefs && !mayRun) cleanupJob(job.id).catch(() => {}); // temporary signed copies are deleted (kept until expiry if a task may exist)
+      job.finishedAt = Date.now();
+      try { putJob(job, { now: true }); } catch (e) { console.error('[jobs] état final non écrit :', scrub(e.message)); }
+      pump();
+    }
+  }
+}
+
+// Free « Aperçu de la requête »: what would be sent, to which provider, how, for how much — nothing is created.
+// deep = also ask the provider for free when it can (Guagu: official upload + /estimate).
+export async function previewJob(input) {
+  const model = await findModel(String(input?.modelId || ''));
+  if (!model) throw new HttpError(400, 'Modèle indisponible — actualise le catalogue ou choisis-en un autre.');
+  if (model.kind !== 'video') throw new HttpError(400, 'L’aperçu de requête concerne les nœuds vidéo.');
+  const prompt = String(input.prompt || '').trim();
+  const params = sanitizeParams('video', model.caps || {}, input.params);
+  const plan = await planVideo(model, input, params, prompt);
+  const out = { ok: !plan.errors.length, model: { id: model.id, label: model.label, provider: model.provider }, params, ...plan };
+  if (input.deep && out.ok && model.provider === 'guagu' && PROVIDERS.guagu.precheck && plan.items.length) {
+    const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(new Error('délai dépassé')), 180000);
+    try {
+      const fake = { model: model.model, params, finalPrompt: plan.finalPrompt, prompt };
+      const ctx = { signal: ctrl.signal, model, items: plan.items, update() {}, guaguAssets: (upload) => toGuaguAssets(plan.items, { upload, signal: ctrl.signal }) };
+      out.providerCheck = await PROVIDERS.guagu.precheck(fake, ctx);
+    } catch (e) { out.providerCheck = { ok: false, message: scrub(e.message) }; } finally { clearTimeout(timer); }
+  }
+  return out;
+}
+
+export function listJobs({ ids, canvasId, kind, status, limit = 300 } = {}) {
+  let list = allJobs();
+  if (ids) { const set = new Set(ids); list = list.filter((j) => set.has(j.id)); }
+  if (canvasId) list = list.filter((j) => j.canvasId === canvasId);
+  if (kind) list = list.filter((j) => j.kind === kind);
+  if (status) list = list.filter((j) => (status === 'active' ? ['queued', 'running'].includes(j.status) : j.status === status));
+  return list.slice().sort((a, b) => b.createdAt - a.createdAt).slice(0, limit).map(publicJob);
+}
+
+export function retryCheck(id) { // re-follow a video whose tracking stopped (task still alive at the provider)
+  const job = getJob(id);
+  if (!job) throw new HttpError(404, 'Génération introuvable');
+  // A provider task id to follow, or a Guagu order (idempotent key: the same order is found or recreated once).
+  if (job.status !== 'error' || !(job.remoteId || (job.provider === 'guagu' && job.idem))) throw new HttpError(400, 'Rien à reprendre pour cette génération.');
+  job.status = 'queued'; job.error = null; job.statusText = 'Reprise du suivi…'; job.resumed = true;
+  putJob(job, { now: true }); queue.push(job.id); pump();
+  return publicJob(job);
+}
+
+// Called once at start: resume what a previous run left unfinished.
+export function resumeJobs() {
+  for (const job of allJobs()) {
+    if (job.status === 'queued') { queue.push(job.id); continue; }
+    if (job.status !== 'running') continue;
+    if (job.kind === 'video' && job.remoteId) { job.status = 'queued'; queue.push(job.id); continue; }
+    if (job.provider === 'guagu' || job.provider === 'demo') { job.status = 'queued'; job.progress = 0; job.resumed = true; queue.push(job.id); continue; } // Guagu is idempotent: same key = same order
+    job.status = 'error'; job.finishedAt = Date.now();
+    job.error = 'Interrompu : l’application a été fermée pendant la génération. GoodAPI a peut-être déjà facturé ce résultat : vérifie ton historique d’utilisation GoodAPI avant de relancer.';
+    putJob(job);
+  }
+  setTimeout(pump, 1500);
+}
+export function shutdownJobs() { shuttingDown = true; for (const c of controllers.values()) c.abort(new Error('arrêt')); }
+
+// ---------------------------------------------------------------- assistant
+const SYS = {
+  enhance: (kind) => `You are an expert prompt writer for AI ${kind === 'video' ? 'video' : 'image'} generation models.
+Rewrite the user's idea into ONE detailed, production-ready prompt in English: subject, setting, composition, ${kind === 'video' ? 'camera movement, action over time, pacing, ' : 'camera and lens, '}lighting, mood, materials, style.
+Keep every concrete requirement from the user (names, exact text to render, colours, counts, places, references such as [Image 1] or @Image1). Keep every @mention exactly as written (@Image1, @Video1, @Audio1, @Rayane, @VoixNana…): they point to reference files.
+Output only the prompt, with no preamble, no quotes and no markdown.`,
+  storyboard: (n) => `You are a film director preparing a storyboard for AI image generation.
+Split the user's idea into exactly ${n} shots that tell the story in order. Keep the same characters, wardrobe, setting and style in every shot: repeat the key visual descriptors in each prompt so every image can be generated alone.
+Answer with JSON only: {"shots":[{"title":"short French title","prompt":"detailed English image prompt"}]}`,
+  text: 'Tu es un assistant de création (scénarios, prompts, textes publicitaires, idées visuelles). Réponds en français sauf demande contraire, de façon concrète et directement utilisable, sans préambule.',
+};
+export const SYSTEM_TEXT = SYS.text;
+
+export async function assist({ mode, text, kind = 'image', shots = 3, modelId, refs = [] }) {
+  const prompt = String(text || '').trim();
+  if (!prompt) throw new HttpError(400, 'Écris d’abord une idée.');
+  const cat = await getCatalog();
+  const s = getSettings();
+  if (modelId && !cat.text.some((m) => m.id === modelId)) throw new HttpError(400, 'Le modèle texte choisi n’est plus disponible : choisis-en un autre dans le compositeur.');
+  const model = cat.text.find((m) => m.id === modelId) || cat.text.find((m) => m.id === s.defaults.text) || cat.text.find((m) => m.provider !== 'demo') || cat.text[0];
+  if (!model) throw new HttpError(400, 'Aucun modèle texte disponible (vérifie la clé texte GoodAPI ou active la Démo).');
+  const n = Math.max(2, Math.min(12, Number(shots) || 3));
+  const job = { id: newId('job'), kind: 'text', model: model.model, prompt, mode, shots: n, system: mode === 'storyboard' ? SYS.storyboard(n) : mode === 'enhance' ? SYS.enhance(kind) : SYS.text, maxTokens: mode === 'storyboard' ? 6000 : 3000, params: {} };
+  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(new Error('délai dépassé (3 min)')), 180000);
+  try {
+    const refBufs = [];
+    for (const id of (refs || []).filter(isSafeId).slice(0, 4)) { const a = getAsset(id); if (a.kind === 'image') refBufs.push({ id, kind: a.kind, ...(await referenceBytes(a, assetPath(a), ctrl.signal)) }); }
+    const out = await PROVIDERS[model.provider].text(job, { signal: ctrl.signal, refs: refBufs, model, update() {} });
+    if (mode !== 'storyboard') return { text: out.trim().replace(/^```\w*\n?|```$/g, '').trim(), model: model.label };
+    const m = out.match(/\{[\s\S]*\}/);
+    let parsed = null; try { parsed = JSON.parse(m ? m[0] : out); } catch { /* below */ }
+    const list = Array.isArray(parsed?.shots) ? parsed.shots : null;
+    if (!list?.length) throw new HttpError(502, 'Le modèle n’a pas renvoyé de storyboard lisible — réessaie.');
+    return { shots: list.slice(0, n).map((x, i) => ({ title: String(x.title || `Plan ${i + 1}`).slice(0, 80), prompt: String(x.prompt || '').slice(0, 4000) })), model: model.label };
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    throw new HttpError(502, scrub(e.message || String(e)));
+  } finally { clearTimeout(timer); }
+}

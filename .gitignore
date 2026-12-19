@@ -1,0 +1,15 @@
+# dependencies and build
+node_modules/
+dist/
+
+# YOUR data: canvases, files, settings (API keys), conversations — never commit
+data/
+.testdata/
+
+# local secrets and system files
+.env
+.env.*
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
