@@ -96,15 +96,15 @@ const num = (description) => ({ type: 'number', description });
 const ROLE_IDS = [...new Set(Object.values(REF_ROLES).flat().map((r) => r.id))];
 export const TOOLS = {
   // canvas (client)
-  read_canvas: { side: 'client', ...S('Lit le canevas ouvert : nœuds (id, type, titre, alias @mention, prompt, modèle, réglages, état, fichiers) et liens (source → cible, rôle).') },
-  add_node: { side: 'client', ...S('Crée un nœud sur le canevas ouvert. type image/video/text/audio. Avec assetId : nœud contenant ce fichier (importé ou de la bibliothèque). Sinon nœud à générer, avec prompt, modèle et réglages.', { type: { type: 'string', enum: ['image', 'video', 'text', 'audio'] }, title: str('Titre court'), prompt: str('Prompt (image/vidéo) ou texte (nœud texte)'), modelId: str('Id de modèle (list_models), ex. guagu:seedance406'), ratio: str('Format, ex. 16:9, 9:16, 1:1'), seconds: num('Durée vidéo en secondes'), resolution: str('Résolution image, ex. 2K'), count: num('Nombre d’images (1, 2, 4)'), alias: str('Nom de mention sans @, ex. Rayane'), assetId: str('Fichier existant à placer dans le nœud'), near: str('Id d’un nœud à côté duquel placer le nouveau') }, ['type']) },
-  update_node: { side: 'client', ...S('Modifie un nœud : titre, prompt (ou texte), modèle, format, durée, alias, fiches de continuité de la scène (cast = ids de fiches), direction sonore (audio).', { nodeId: str('Id du nœud'), title: str(''), prompt: str(''), modelId: str(''), ratio: str(''), seconds: num(''), resolution: str(''), count: num(''), alias: str('Nom de mention sans @ ; vide pour retirer'), cast: { type: 'array', items: { type: 'string' }, description: 'Ids des fiches de continuité de la scène' }, audio: { type: 'object', description: 'Direction sonore : { language, lines:[{speaker, text, emotion, intonation, speed}], music, ambience, sfx, lipSync }' } }, ['nodeId']) },
-  connect: { side: 'client', ...S('Relie deux nœuds : la source devient une référence de la cible. Rôle facultatif (vidéos) : identity, face, outfit, set, environment, prop, style, composition, continuity, first_frame, last_frame, motion, camera, performance, action, edit, previous, extend, voice, dialogue, narration, music, ambience, sfx, rhythm.', { source: str('Id du nœud source'), target: str('Id du nœud cible'), role: { type: 'string', enum: ROLE_IDS } }, ['source', 'target']) },
+  read_canvas: { side: 'client', ...S('Lit le canevas ouvert : nœuds (id, type, titre, alias @mention, prompt, modèle, réglages, état, fichiers) et liens (« source>cible:rôle »). Les prompts longs sont raccourcis (promptChars = longueur réelle) ; si la liste est partielle, « next » donne le décalage de la suite. Avec nodeId : un seul nœud en entier (prompt complet, position, ses liens).', { nodeId: str('Id (ou alias @mention) d’un nœud à lire en entier'), offset: num('Début de la liste (la valeur « next » d’une lecture partielle)') }) },
+  add_node: { side: 'client', ...S('Crée un nœud sur le canevas ouvert. type image/video/text/audio. Avec assetId : nœud contenant ce fichier (importé ou de la bibliothèque). Sinon nœud à générer, avec prompt, modèle et réglages.', { type: { type: 'string', enum: ['image', 'video', 'text', 'audio'] }, title: str('Titre court'), prompt: str('Prompt (image/vidéo) ou texte (nœud texte)'), modelId: str('Id de modèle (list_models), ex. guagu:seedance406 ; le libellé exact affiché dans l’application est accepté'), ratio: str('Format, ex. 16:9, 9:16, 1:1'), seconds: num('Durée vidéo en secondes'), resolution: str('Résolution image, ex. 2K'), count: num('Nombre d’images (1, 2, 4)'), alias: str('Nom de mention sans @, ex. Rayane'), assetId: str('Fichier existant à placer dans le nœud'), near: str('Id (ou alias @mention) d’un nœud à côté duquel placer le nouveau') }, ['type']) },
+  update_node: { side: 'client', ...S('Modifie un nœud : titre, prompt (ou texte), modèle, format, durée, alias, fiches de continuité de la scène (cast = ids de fiches), direction sonore (audio).', { nodeId: str('Id du nœud (ou son alias @mention)'), title: str(''), prompt: str(''), modelId: str('Id de modèle ou libellé exact'), ratio: str(''), seconds: num(''), resolution: str(''), count: num(''), alias: str('Nom de mention sans @ ; vide pour retirer'), cast: { type: 'array', items: { type: 'string' }, description: 'Ids des fiches de continuité de la scène' }, audio: { type: 'object', description: 'Direction sonore : { language, lines:[{speaker, text, emotion, intonation, speed}], music, ambience, sfx, lipSync }' } }, ['nodeId']) },
+  connect: { side: 'client', ...S('Relie deux nœuds : la source devient une référence de la cible. Rôle facultatif (vidéos) : identity, face, outfit, set, environment, prop, style, composition, continuity, first_frame, last_frame, motion, camera, performance, action, edit, previous, extend, voice, dialogue, narration, music, ambience, sfx, rhythm.', { source: str('Id du nœud source (ou son alias @mention)'), target: str('Id du nœud cible (ou son alias @mention)'), role: { type: 'string', enum: ROLE_IDS } }, ['source', 'target']) },
   disconnect: { side: 'client', ...S('Supprime un lien (par id de lien, ou par source et cible).', { edgeId: str(''), source: str(''), target: str('') }) },
   delete_nodes: { side: 'client', ...S('Supprime des nœuds. Ceux que tu n’as pas créés demandent la confirmation de l’utilisateur.', { nodeIds: { type: 'array', items: { type: 'string' } } }, ['nodeIds']) },
-  generate: { side: 'client', ...S('Lance la génération d’un nœud image, vidéo ou texte. L’application affiche le coût et DEMANDE TOUJOURS la confirmation de l’utilisateur ; s’il refuse, n’insiste pas.', { nodeId: str('Id du nœud') }, ['nodeId']) },
-  continue_scene: { side: 'client', ...S('Pour une vidéo terminée : extrait sa dernière image et crée le nœud vidéo de la scène suivante, relié (première image + scène précédente).', { nodeId: str('Id du nœud vidéo') }, ['nodeId']) },
-  focus_node: { side: 'client', ...S('Sélectionne un nœud et centre la vue dessus.', { nodeId: str('') }, ['nodeId']) },
+  generate: { side: 'client', ...S('Lance la génération d’un nœud image, vidéo ou texte. L’application affiche le coût et DEMANDE TOUJOURS la confirmation de l’utilisateur ; s’il refuse, n’insiste pas.', { nodeId: str('Id du nœud (ou son alias @mention)') }, ['nodeId']) },
+  continue_scene: { side: 'client', ...S('Pour une vidéo terminée : extrait sa dernière image et crée le nœud vidéo de la scène suivante, relié (première image + scène précédente).', { nodeId: str('Id du nœud vidéo (ou son alias @mention)') }, ['nodeId']) },
+  focus_node: { side: 'client', ...S('Sélectionne un nœud et centre la vue dessus.', { nodeId: str('Id du nœud (ou son alias @mention)') }, ['nodeId']) },
   open_canvas: { side: 'client', ...S('Ouvre un canevas existant (id de list_canvases).', { canvasId: str('') }, ['canvasId']) },
   create_canvas: { side: 'client', ...S('Crée un nouveau canevas vide et l’ouvre.', { name: str('Nom du canevas') }, ['name']) },
   // server
@@ -399,13 +399,19 @@ async function forModel(conv, run) {
   const lastImgs = new Set(msgs.filter((m) => m.ui?.lookAt).slice(-2).map((m) => m.ui.lookAt));
   const attMsg = msgs.findLast((m) => m.role === 'user' && attImageIds(m.attachments).length);
   const fullText = new Set(msgs.filter((m) => m.role === 'user' && m.attachments?.some((t) => t.text)).slice(-2)); // the two latest in full
+  // Tool results are trimmed for the model, but the LATEST result of each tool (the canvas just read, the model list…) is
+  // kept nearly whole: the old flat 8 000-character cut hid the links and the last nodes of a big canvas from the agent.
+  // An older full read of the canvas shrinks to a stub (it is stale anyway, and re-sent at every step).
+  const toolKey = (c) => { const n = c.function?.name; if (n === 'read_canvas') { try { if (JSON.parse(c.function.arguments || '{}').nodeId) return 'read_canvas:node'; } catch { /* a full read */ } } return n || ''; };
+  const callKey = new Map(); for (const m of msgs) for (const c of m.tool_calls || []) callKey.set(c.id, toolKey(c));
+  const lastResult = new Map(); msgs.forEach((m, i) => { if (m.role === 'tool') lastResult.set(callKey.get(m.tool_call_id) || '', i); });
   const urls = new Map();
   for (const id of attMsg ? attImageIds(attMsg.attachments) : []) {
     let url = run.cache.get(id)?.url;
     if (!url) { try { url = await visionUrl(store.getAsset(id)); } catch { url = null; } if (url) run.cache.set(id, { assetId: id, url }); }
     if (url) urls.set(id, url);
   }
-  return [{ role: 'system', content: systemPrompt(run) }, ...msgs.map((m) => {
+  return [{ role: 'system', content: systemPrompt(run) }, ...msgs.map((m, i) => {
     if (m.ui?.during) return { role: 'user', content: `(Message de ${who()} pendant ton travail) ${m.content}` };
     if (m.ui?.lookAt) {
       const img = run.images.find((x) => x.assetId === m.ui.lookAt) || run.cache.get(m.ui.lookAt);
@@ -418,7 +424,12 @@ async function forModel(conv, run) {
     }
     const { ui, attachments, ...rest } = m;
     if (rest.role === 'assistant' && rest.tool_calls?.length && !rest.content) return { ...rest, content: null };
-    return rest.role === 'tool' && typeof rest.content === 'string' && rest.content.length > 8000 ? { ...rest, content: `${rest.content.slice(0, 8000)}…(tronqué)` } : rest;
+    if (rest.role === 'tool' && typeof rest.content === 'string') {
+      const key = callKey.get(rest.tool_call_id) || ''; const latest = lastResult.get(key) === i;
+      const limit = latest ? 16000 : key === 'read_canvas' ? 1500 : 8000;
+      if (rest.content.length > limit) return { ...rest, content: `${rest.content.slice(0, limit)}…(tronqué${key === 'read_canvas' && !latest ? ' : lecture plus ancienne, relis le canevas pour son état actuel' : ''})` };
+    }
+    return rest;
   })];
 }
 
@@ -646,7 +657,7 @@ export async function runAgent(req, res, body = {}) {
       send('thinking', { step });
       let out;
       if (demo) { await sleep(400, ctrl.signal); out = finalTurn ? { content: 'Démo arrêtée : budget atteint.', tool_calls: [] } : scripted ? await demoAutoTurn(run, message) : await demoTurn(step, message, run, atts); if (out.content) send('delta', { text: out.content }); }
-      else out = await chatStream({ model: model.model, messages: await forModel(conv, run), tools: toolSchemas(mode), ...(finalTurn ? { toolChoice: 'none' } : {}), keyRole: model.keyRole || 'text', signal: ctrl.signal, onDelta: (t) => send('delta', { text: t }) });
+      else out = await chatStream({ model: model.model, messages: await forModel(conv, run), tools: toolSchemas(mode), ...(finalTurn ? { toolChoice: 'none' } : {}), keyRole: model.keyRole || 'text', signal: ctrl.signal, onDelta: (t) => send('delta', { text: t }), onRetry: ({ why, wait, attempt, of }) => send('info', { text: `Le modèle ne répond pas (${why}) : nouvel essai dans ${wait} s (${attempt}/${of}).` }) });
       if (finalTurn) out.tool_calls = []; // last answer: a summary, no more actions
       conv.messages.push({ role: 'assistant', content: out.content || '', ...(out.tool_calls.length ? { tool_calls: out.tool_calls } : {}) });
       send('assistant_end', {});
@@ -678,7 +689,8 @@ export async function runAgent(req, res, body = {}) {
         }
         const text = scrub(JSON.stringify(result));
         send('tool_result', { id: tc.id, name, ok: !result?.error, summary: (result?.error || result?.summary || '').slice(0, 300) });
-        conv.messages.push({ role: 'tool', tool_call_id: tc.id, content: text.slice(0, 20000) });
+        // a result over the limit says so (the model must not think it saw everything)
+        conv.messages.push({ role: 'tool', tool_call_id: tc.id, content: text.length > 20000 ? `${text.slice(0, 19800)}…[résultat coupé : ${text.length} caractères au total ; fais une demande plus ciblée]` : text });
       }
       for (const img of run.images.splice(0)) { run.cache.set(img.assetId, img); conv.messages.push({ role: 'user', content: '(Image demandée avec look_at)', ui: { lookAt: img.assetId, fromTool: true } }); }
       saveConv(conv);

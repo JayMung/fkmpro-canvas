@@ -82,7 +82,7 @@ Tout est dans le dossier `data/` à côté de l’application (ou celui indiqué
 npm install
 FKM_DEV_ORIGIN=http://localhost:5173 node server.mjs --no-open   # API (port 47700)
 npm run dev                                                      # interface Vite (port 5173)
-npm test                                                         # 53 tests hors ligne, sans clé ni crédit
+npm test                                                         # 70 tests hors ligne, sans clé ni crédit
 ```
 
 Structure : `server.mjs` + `server/` (serveur Node sans dépendance : API, fournisseurs, tâches, agent, skills), `src/` (interface React 19 + @xyflow/react), `src/shared/` (code commun serveur / navigateur), `tests/` (tests `node:test`, fournisseurs simulés), `public/vendor/pdfjs` (Mozilla PDF.js pour les PDF joints).

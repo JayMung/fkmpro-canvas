@@ -342,25 +342,47 @@ export default { name: 'goodapi', label: 'GoodAPI', catalog, image, text, video,
 // -------------------------------------------------------------------- agent chat (tools, streaming)
 // OpenAI-compatible chat with function calling, streamed: text deltas go to onDelta, tool calls are
 // rebuilt from their fragments. Falls back to a non-streamed answer when the gateway sends plain JSON.
-export async function chatStream({ model, messages, tools, toolChoice = 'auto', keyRole = 'text', signal, onDelta, maxTokens = 4096, timeoutMs = 300000 }) {
+// A rate limit, a busy gateway or a dropped connection BEFORE the first byte is retried after a pause (seconds, here
+// 3, 8, 20, 45; FKM_CHAT_RETRY_WAITS overrides): a long autonomous run must not stop for one 429. Nothing is retried
+// once text or a tool call has started to arrive, and a request that timed out is never repeated.
+const chatWaits = () => (process.env.FKM_CHAT_RETRY_WAITS || '3,8,20,45').split(',').map(Number).filter((n) => Number.isFinite(n) && n >= 0);
+const CHAT_RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
+export async function chatStream({ model, messages, tools, toolChoice = 'auto', keyRole = 'text', signal, onDelta, onRetry, maxTokens = 4096, timeoutMs = 300000 }) {
   const key = creds(keyRole);
   let body = { model, messages, ...(tools?.length ? { tools, tool_choice: toolChoice } : {}), stream: true, stream_options: { include_usage: true }, max_tokens: maxTokens };
+  const waits = chatWaits(); let transient = 0;
+  // → true once the pause is done (the caller starts a new attempt); false when the retries are used up
+  const pauseBeforeRetry = async (why, retryAfter = 0) => {
+    if (transient >= waits.length || signal?.aborted) return false;
+    const wait = Math.min(60, retryAfter || waits[transient]); transient++;
+    onRetry?.({ why, wait, attempt: transient, of: waits.length });
+    await sleep(wait * 1000, signal);
+    return true;
+  };
   for (let attempt = 1; ; attempt++) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error('délai dépassé')), timeoutMs);
     const onAbort = () => ctrl.abort(signal.reason);
     signal?.addEventListener('abort', onAbort, { once: true });
+    let started = false; // text or a tool call has reached the caller: too late to start over
     try {
       let res;
       try { res = await fetch(`${base()}/v1/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal }); }
-      catch (e) { if (signal?.aborted) throw e; throw new ProviderError(`Réseau : ${scrub(e?.cause?.message || e?.message || e)}`, { retryable: true, ambiguous: true }); }
+      catch (e) {
+        if (signal?.aborted) throw e;
+        const timedOut = ctrl.signal.aborted; // our own 5-minute limit: the gateway may still be working on it
+        if (!timedOut && await pauseBeforeRetry('réseau')) continue;
+        throw new ProviderError(`Réseau : ${scrub(e?.cause?.message || e?.message || e)}`, { retryable: true, ambiguous: true });
+      }
       if (!res.ok) {
         const text = await res.text();
         if (res.status === 400 && attempt < 4) { // gateways differ on these optional fields: drop / rename and retry once each
           if (/stream_options/i.test(text) && body.stream_options) { const { stream_options: _, ...b } = body; body = b; continue; }
           if (/max_completion_tokens|max_tokens/i.test(text) && body.max_tokens) { const { max_tokens: mt, ...b } = body; body = { ...b, max_completion_tokens: mt }; continue; }
         }
-        throw failure({ status: res.status, text, retryAfter: Number(res.headers.get('retry-after')) || 0 });
+        const retryAfter = Number(res.headers.get('retry-after')) || 0;
+        if (CHAT_RETRY_STATUS.has(res.status) && await pauseBeforeRetry(res.status, retryAfter)) continue;
+        throw failure({ status: res.status, text, retryAfter });
       }
       if (!/event-stream/i.test(res.headers.get('content-type') || '')) {
         const j = await res.json();
@@ -371,30 +393,38 @@ export async function chatStream({ model, messages, tools, toolChoice = 'auto', 
       }
       const reader = res.body.getReader(); const dec = new TextDecoder();
       let buf = ''; let content = ''; let usage = null; let finish = null; const calls = [];
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        for (let i; (i = buf.indexOf('\n')) >= 0;) {
-          const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
-          if (!line.startsWith('data:')) continue;
-          const data = line.slice(5).trim();
-          if (!data || data === '[DONE]') continue;
-          let j; try { j = JSON.parse(data); } catch { continue; }
-          if (j.error) throw new ProviderError(`${model} : ${scrub(j.error.message || JSON.stringify(j.error))}`);
-          if (j.usage) usage = j.usage;
-          const ch = j.choices?.[0]; if (!ch) continue;
-          const d = ch.delta || {};
-          if (typeof d.content === 'string' && d.content) { content += d.content; onDelta?.(d.content); }
-          for (const tc of d.tool_calls || []) {
-            const k = Number.isInteger(tc.index) ? tc.index : calls.length;
-            calls[k] ||= { id: '', type: 'function', function: { name: '', arguments: '' } };
-            if (tc.id) calls[k].id = tc.id;
-            if (tc.function?.name) calls[k].function.name += tc.function.name;
-            if (tc.function?.arguments) calls[k].function.arguments += tc.function.arguments;
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          for (let i; (i = buf.indexOf('\n')) >= 0;) {
+            const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+            if (!line.startsWith('data:')) continue;
+            const data = line.slice(5).trim();
+            if (!data || data === '[DONE]') continue;
+            let j; try { j = JSON.parse(data); } catch { continue; }
+            if (j.error) throw new ProviderError(`${model} : ${scrub(j.error.message || JSON.stringify(j.error))}`);
+            if (j.usage) usage = j.usage;
+            const ch = j.choices?.[0]; if (!ch) continue;
+            const d = ch.delta || {};
+            if (typeof d.content === 'string' && d.content) { content += d.content; started = true; onDelta?.(d.content); }
+            for (const tc of d.tool_calls || []) {
+              started = true;
+              const k = Number.isInteger(tc.index) ? tc.index : calls.length;
+              calls[k] ||= { id: '', type: 'function', function: { name: '', arguments: '' } };
+              if (tc.id) calls[k].id = tc.id;
+              if (tc.function?.name) calls[k].function.name += tc.function.name;
+              if (tc.function?.arguments) calls[k].function.arguments += tc.function.arguments;
+            }
+            if (ch.finish_reason) finish = ch.finish_reason;
           }
-          if (ch.finish_reason) finish = ch.finish_reason;
         }
+      } catch (e) {
+        // the connection dropped before anything arrived: start over; after that a retry would repeat what the user already read
+        if (signal?.aborted || started || ctrl.signal.aborted || e instanceof ProviderError) throw e;
+        if (await pauseBeforeRetry('réseau')) continue;
+        throw new ProviderError(`Réseau : ${scrub(e?.cause?.message || e?.message || e)}`, { retryable: true, ambiguous: true });
       }
       return { content, tool_calls: calls.filter(Boolean).map((c, i) => ({ ...c, id: c.id || `call_${i}` })), usage, finish };
     } finally { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); }

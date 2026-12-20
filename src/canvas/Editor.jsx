@@ -29,6 +29,7 @@ import VideoTools from './VideoTools.jsx';
 import CreditOptimizer from './CreditOptimizer.jsx';
 import { REF_ROLES, roleSupport, roleLabel } from '../shared/multimodal.js';
 import { registerCanvas, agentCreated } from '../agent/bridge.js';
+import { resolveNodeRef, nodeRefError, resolveModelRef, fitCanvas, clipText } from '../agent/canvasView.js';
 
 const edgeTypes = { flow: FlowEdge };
 // Stable props for React Flow (inline arrays would make it re-register its key listeners on every render).
@@ -1076,17 +1077,32 @@ export default function Editor({ doc, query }) {
     name: () => nameRef.current,
     selection: () => nodesRef.current.filter((n) => n.selected).map((n) => ({ id: n.id, title: n.data?.title, type: n.type })),
     handlers: {
-      read_canvas: async () => {
+      // a: { nodeId } = one node in full (whole prompt, position, its links); { offset } = next page of a big canvas.
+      // The result always fits the tool-result limit: long prompts are shortened (promptChars gives the real length) and
+      // the links are listed as "source>cible:rôle" — the old output was cut mid-JSON on large canvases (links and last nodes lost).
+      read_canvas: async (a = {}) => {
         if (nodesRef.current.some((n) => n.data?.jobId && (busyStatus(n.data.status) || n.data.status === 'error'))) await agentFns.current.syncJobsNow();
-        const summ = (n) => { const o = currentOutput(n); const d = n.data || {}; return { id: n.id, type: n.type, title: d.title, ...(d.alias ? { alias: d.alias } : {}), ...(d.prompt ? { prompt: d.prompt.slice(0, 500) } : {}), ...(n.type === 'text' && d.text ? { text: d.text.slice(0, 800) } : {}), ...(d.modelId ? { modelId: d.modelId } : {}), ...(d.params ? { params: d.params } : {}), status: d.source === 'upload' || d.source === 'derived' ? 'fichier' : d.status, ...(o && !o.missing ? { file: { assetId: o.id, kind: o.kind, ...(o.width ? { size: `${o.width}x${o.height}` } : {}), ...(o.duration ? { duration: o.duration } : {}) } } : {}), ...((d.outputs?.length || 0) > 1 ? { versions: d.outputs.length } : {}), ...(d.cast?.length ? { cast: d.cast } : {}), ...(d.audio ? { audio: true } : {}), ...(d.error ? { error: d.error.slice(0, 200) } : {}), ...(d.jobId ? { jobId: d.jobId } : {}), position: { x: Math.round(n.position.x), y: Math.round(n.position.y) } }; };
-        const ns = nodesRef.current.filter((n) => n.type !== 'group'); const es = edgesRef.current;
-        return { canvas: { id: doc.id, name: nameRef.current }, nodes: ns.slice(0, 300).map(summ), edges: es.slice(0, 600).map((e) => ({ id: e.id, source: e.source, target: e.target, ...(e.data?.role ? { role: e.data.role } : {}) })), selected: ns.filter((n) => n.selected).map((n) => n.id), summary: `${ns.length} nœuds, ${es.length} liens` };
+        const summ = (n, L = { prompt: 300, text: 400 }, full = false) => {
+          const o = currentOutput(n); const d = n.data || {};
+          const p = d.prompt ? clipText(d.prompt, full ? 6000 : L.prompt) : null; const t = n.type === 'text' && d.text ? clipText(d.text, full ? 6000 : L.text) : null;
+          return { id: n.id, type: n.type, title: d.title, ...(d.alias ? { alias: d.alias } : {}), ...(p ? { prompt: p.value, ...(p.chars ? { promptChars: p.chars } : {}) } : {}), ...(t ? { text: t.value, ...(t.chars ? { textChars: t.chars } : {}) } : {}), ...(d.modelId ? { modelId: d.modelId } : {}), ...(d.params ? { params: d.params } : {}), status: d.source === 'upload' || d.source === 'derived' ? 'fichier' : d.status, ...(o && !o.missing ? { file: { assetId: o.id, kind: o.kind, ...(o.width ? { size: `${o.width}x${o.height}` } : {}), ...(o.duration ? { duration: o.duration } : {}) } } : {}), ...((d.outputs?.length || 0) > 1 ? { versions: d.outputs.length } : {}), ...(d.cast?.length ? { cast: d.cast } : {}), ...(d.audio ? { audio: true } : {}), ...(d.error ? { error: d.error.slice(0, 200) } : {}), ...(d.jobId ? { jobId: d.jobId } : {}), ...(full ? { position: { x: Math.round(n.position.x), y: Math.round(n.position.y) } } : {}) };
+        };
+        const es = edgesRef.current;
+        const line = (e) => ({ source: e.source, target: e.target, ...(e.data?.role ? { role: e.data.role } : {}) });
+        if (a.nodeId !== undefined && a.nodeId !== null && a.nodeId !== '') {
+          const n = resolveNodeRef(nodesRef.current, a.nodeId);
+          if (!n) return { error: nodeRefError(a.nodeId) };
+          return { canvas: { id: doc.id, name: nameRef.current }, node: summ(n, undefined, true), links: es.filter((e) => e.source === n.id || e.target === n.id).map((e) => { const l = line(e); return `${l.source}>${l.target}${l.role ? `:${l.role}` : ''}`; }), summary: `« ${n.data?.title || n.id} » en détail` };
+        }
+        const ns = nodesRef.current.filter((n) => n.type !== 'group');
+        const page = fitCanvas({ nodes: ns, edges: es.map(line), summarize: (n, L) => summ(n, L), offset: a.offset });
+        return { canvas: { id: doc.id, name: nameRef.current }, ...page, selected: ns.filter((n) => n.selected).map((n) => n.id), summary: `${ns.length} nœuds, ${es.length} liens${page.next !== undefined ? ` (liste partielle : suite à partir de ${page.next})` : ''}` };
       },
       add_node: async (a) => {
         const F = agentFns.current;
         const type = ['image', 'video', 'text', 'audio'].includes(a.type) ? a.type : null;
         if (!type) return { error: 'type invalide (image, video, text ou audio).' };
-        const near = a.near && nodesRef.current.find((n) => n.id === a.near);
+        const near = a.near && resolveNodeRef(nodesRef.current, a.near);
         let pos;
         if (near) { const p = absPos(near); const sz = nodeSize(near); pos = freeSpot(p.x + sz.w + 120, p.y, 320, 260); } else { const c = centerPos(); pos = freeSpot(c.x, c.y, 320, 260); }
         let node;
@@ -1098,7 +1114,7 @@ export default function Editor({ doc, query }) {
           if (type === 'audio') return { error: 'Un nœud audio contient un fichier : donne assetId (import_pc_file ou search_library).' };
           const cat = getState().catalog;
           const data = { ...(a.title ? { title: String(a.title).slice(0, 120) } : {}), ...(type === 'text' ? { text: String(a.prompt || '') } : { prompt: String(a.prompt || '') }) };
-          if (a.modelId) { const m = (cat?.[type] || []).find((x) => x.id === a.modelId); if (!m) return { error: `Modèle inconnu pour un nœud ${type} : ${a.modelId} (voir list_models).` }; data.modelId = m.id; }
+          if (a.modelId) { const r = resolveModelRef(cat?.[type] || [], a.modelId, `un nœud ${type}`); if (r.error) return { error: r.error }; data.modelId = r.model.id; }
           const params = {}; for (const k of ['ratio', 'seconds', 'resolution', 'count']) if (a[k] !== undefined && a[k] !== null && a[k] !== '') params[k] = k === 'seconds' || k === 'count' ? Number(a[k]) : String(a[k]);
           if (Object.keys(params).length) data.params = { ...(newNodeData(type).params || {}), ...params };
           node = F.addNode(type, pos, data, { noSelect: true });
@@ -1110,12 +1126,12 @@ export default function Editor({ doc, query }) {
       },
       update_node: (a) => {
         const F = agentFns.current;
-        const n = nodesRef.current.find((x) => x.id === a.nodeId);
-        if (!n) return { error: 'Nœud introuvable (relis le canevas).' };
+        const n = resolveNodeRef(nodesRef.current, a.nodeId);
+        if (!n) return { error: nodeRefError(a.nodeId) };
         const patch = {};
         if (a.title !== undefined) patch.title = String(a.title).slice(0, 120) || n.data.title;
         if (a.prompt !== undefined) { if (n.type === 'text') patch.text = String(a.prompt); else patch.prompt = String(a.prompt); }
-        if (a.modelId !== undefined) { const m = (getState().catalog?.[n.type] || []).find((x) => x.id === a.modelId); if (!m) return { error: `Modèle inconnu pour un nœud ${n.type} : ${a.modelId}` }; patch.modelId = m.id; }
+        if (a.modelId !== undefined) { const r = resolveModelRef(getState().catalog?.[n.type] || [], a.modelId, `un nœud ${n.type}`); if (r.error) return { error: r.error }; patch.modelId = r.model.id; }
         const params = {}; for (const k of ['ratio', 'seconds', 'resolution', 'count']) if (a[k] !== undefined && a[k] !== null && a[k] !== '') params[k] = k === 'seconds' || k === 'count' ? Number(a[k]) : String(a[k]);
         if (Object.keys(params).length) patch.params = { ...(n.data.params || {}), ...params };
         if (Array.isArray(a.cast)) patch.cast = a.cast.filter((id) => sheetsRef.current.some((sh) => sh.id === id));
@@ -1126,27 +1142,30 @@ export default function Editor({ doc, query }) {
       },
       connect: (a) => {
         const F = agentFns.current;
-        const sN = nodesRef.current.find((n) => n.id === a.source); const tN = nodesRef.current.find((n) => n.id === a.target);
-        if (!sN || !tN) return { error: 'Nœud source ou cible introuvable.' };
+        // source / target: id, @alias or exact title (the agent writes them the way the prompts do)
+        const sN = resolveNodeRef(nodesRef.current, a.source); const tN = resolveNodeRef(nodesRef.current, a.target);
+        if (!sN) return { error: nodeRefError(a.source, 'Source') };
+        if (!tN) return { error: nodeRefError(a.target, 'Cible') };
         const role = a.role && a.role !== 'auto' ? a.role : null;
         if (role && !(REF_ROLES[sN.type] || []).some((r) => r.id === role)) return { error: `Rôle « ${role} » impossible pour un nœud ${sN.type}.` };
-        const existing = edgesRef.current.find((e) => e.source === a.source && e.target === a.target);
+        const existing = edgesRef.current.find((e) => e.source === sN.id && e.target === tN.id);
         if (existing) { if (role) F.setEdgeRole(existing.id, role); return { edgeId: existing.id, summary: 'Lien déjà présent' + (role ? ` : rôle ${roleLabel(sN.type, role)}` : '') }; }
-        if (!F.isValidConnection({ source: a.source, target: a.target })) return { error: 'Lien impossible (même nœud, cible audio ou groupe).' };
+        if (!F.isValidConnection({ source: sN.id, target: tN.id })) return { error: 'Lien impossible (même nœud, cible audio ou groupe).' };
         F.record();
         const id = uid('e');
-        setEdges((es) => [...es, { id, source: a.source, target: a.target, type: 'flow', ...(role ? { data: { role, kind: sN.type } } : {}) }]);
+        setEdges((es) => [...es, { id, source: sN.id, target: tN.id, type: 'flow', ...(role ? { data: { role, kind: sN.type } } : {}) }]);
         F.markDirty();
         return { edgeId: id, summary: `« ${sN.data.title} » → « ${tN.data.title} »${role ? ` (${roleLabel(sN.type, role)})` : ''}` };
       },
       disconnect: (a) => {
-        const e = edgesRef.current.find((x) => (a.edgeId ? x.id === a.edgeId : x.source === a.source && x.target === a.target));
+        const sId = a.edgeId ? null : resolveNodeRef(nodesRef.current, a.source)?.id; const tId = a.edgeId ? null : resolveNodeRef(nodesRef.current, a.target)?.id;
+        const e = edgesRef.current.find((x) => (a.edgeId ? x.id === a.edgeId : !!sId && !!tId && x.source === sId && x.target === tId));
         if (!e) return { error: 'Lien introuvable.' };
         agentFns.current.removeEdge(e.id);
         return { ok: true, summary: 'Lien supprimé' };
       },
       delete_nodes: async (a) => {
-        const ids = (Array.isArray(a.nodeIds) ? a.nodeIds : []).filter((id) => nodesRef.current.some((n) => n.id === id));
+        const ids = [...new Set((Array.isArray(a.nodeIds) ? a.nodeIds : []).map((ref) => resolveNodeRef(nodesRef.current, ref)?.id).filter(Boolean))];
         if (!ids.length) return { error: 'Aucun de ces nœuds n’existe.' };
         const foreign = ids.filter((id) => !agentCreated.has(id));
         if (foreign.length) {
@@ -1159,11 +1178,12 @@ export default function Editor({ doc, query }) {
       },
       // ctx (from the agent panel): { mode: 'auto' | 'guided', budgetLeft, signal } of the agent's run.
       generate: async (a, ctx = {}) => {
-        if (!nodesRef.current.some((n) => n.id === a.nodeId)) return { error: 'Nœud introuvable.' };
-        const targetBusy = () => busyStatus(nodesRef.current.find((n) => n.id === a.nodeId)?.data?.status);
+        const nodeId = resolveNodeRef(nodesRef.current, a.nodeId)?.id; // id, @alias or exact title
+        if (!nodeId) return { error: nodeRefError(a.nodeId) };
+        const targetBusy = () => busyStatus(nodesRef.current.find((n) => n.id === nodeId)?.data?.status);
         // A reference still being generated (or finished but not applied here yet) must never be skipped or replaced
         // by its previous version: sync with the server first, then refuse while it is not ready.
-        const notReady = () => edgesRef.current.filter((e) => e.target === a.nodeId).map((e) => nodesRef.current.find((n) => n.id === e.source))
+        const notReady = () => edgesRef.current.filter((e) => e.target === nodeId).map((e) => nodesRef.current.find((n) => n.id === e.source))
           .filter((n) => n && ((['image', 'video', 'audio'].includes(n.type) && (busyStatus(n.data?.status) || (!currentOutput(n) && n.data?.jobId))) || (n.type === 'text' && busyStatus(n.data?.status))));
         if (notReady().length || targetBusy()) await agentFns.current.syncJobsNow(); // results applied at once (flushSync)
         if (ctx.signal?.aborted) return { cancelled: true, summary: 'Agent arrêté : rien n’a été lancé' };
@@ -1171,13 +1191,13 @@ export default function Editor({ doc, query }) {
         if (waiting.length) return { error: `Référence pas encore prête : ${waiting.map((n) => `« ${n.data?.title || n.id} »${n.data?.status === 'error' ? ' (en échec : à régénérer)' : ' (génération en cours)'}`).join(', ')}. Attends-la avec wait_jobs, puis relance generate.` };
         const auto = ctx.mode === 'auto';
         const st = getState().settings;
-        const r = await agentFns.current.generate(a.nodeId, auto
+        const r = await agentFns.current.generate(nodeId, auto
           ? { agent: true, budgetLeft: Number.isFinite(ctx.budgetLeft) ? ctx.budgetLeft : 0, reason: 'lancée par l’agent', signal: ctx.signal }
           : { agent: true, forceConfirm: st?.agent?.confirmGenerations !== false, reason: 'demandée par l’agent', signal: ctx.signal });
         return { ...r, summary: r?.cancelled ? (auto ? 'Génération non lancée (refusée dans l’application)' : 'Génération refusée par l’utilisateur') : r?.error ? r.error : `Génération lancée (${r?.model || ''})` };
       },
-      continue_scene: async (a) => { const src = nodesRef.current.find((n) => n.id === a.nodeId); if (src && (busyStatus(src.data?.status) || (!currentOutput(src) && src.data?.jobId))) await agentFns.current.syncJobsNow(); const r = await agentFns.current.continueScene(a.nodeId); return { ...r, summary: r?.error || 'Scène suivante préparée (dernière image + nouveau nœud vidéo)' }; },
-      focus_node: (a) => { if (!nodesRef.current.some((n) => n.id === a.nodeId)) return { error: 'Nœud introuvable.' }; if (!isEditable(document.activeElement)) agentFns.current.select(a.nodeId); agentFns.current.focusNode(a.nodeId); return { ok: true, summary: 'Nœud centré' }; },
+      continue_scene: async (a) => { const src = resolveNodeRef(nodesRef.current, a.nodeId); if (!src) return { error: nodeRefError(a.nodeId) }; if (busyStatus(src.data?.status) || (!currentOutput(src) && src.data?.jobId)) await agentFns.current.syncJobsNow(); const r = await agentFns.current.continueScene(src.id); return { ...r, summary: r?.error || 'Scène suivante préparée (dernière image + nouveau nœud vidéo)' }; },
+      focus_node: (a) => { const n = resolveNodeRef(nodesRef.current, a.nodeId); if (!n) return { error: nodeRefError(a.nodeId) }; if (!isEditable(document.activeElement)) agentFns.current.select(n.id); agentFns.current.focusNode(n.id); return { ok: true, summary: 'Nœud centré' }; },
     },
   }), [doc.id]); // eslint-disable-line react-hooks/exhaustive-deps
 

@@ -38,7 +38,11 @@ before(async () => {
     if (u.pathname === '/api/pricing') return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
     if (u.pathname === '/api/status') return new Response(JSON.stringify({ data: { quota_per_unit: 500000 } }), { status: 200, headers: { 'content-type': 'application/json' } });
     if (u.pathname === '/api/usage/token/') { const v = used; used += 25000; return new Response(JSON.stringify({ data: { total_used: v } }), { status: 200, headers: { 'content-type': 'application/json' } }); }
-    if (u.pathname === '/v1/chat/completions') { const { note, ...msg } = replies.shift() || { content: 'fin' }; if (note) agent.postRunMessage(lastRunId, note); return new Response(JSON.stringify({ choices: [{ message: msg, finish_reason: msg.tool_calls ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 20 } }), { status: 200, headers: { 'content-type': 'application/json' } }); }
+    if (u.pathname === '/v1/chat/completions') {
+      const r = replies.shift() || { content: 'fin' };
+      if (r.__throw) throw new TypeError('fetch failed'); // the connection drops before any answer
+      if (r.__status) return new Response(JSON.stringify({ error: { message: r.__message || 'gateway busy' } }), { status: r.__status, headers: { 'content-type': 'application/json', ...(r.__retryAfter !== undefined ? { 'retry-after': String(r.__retryAfter) } : {}) } });
+      const { note, ...msg } = r; if (note) agent.postRunMessage(lastRunId, note); return new Response(JSON.stringify({ choices: [{ message: msg, finish_reason: msg.tool_calls ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 20 } }), { status: 200, headers: { 'content-type': 'application/json' } }); }
     throw new Error(`unexpected ${u.host}${u.pathname}`);
   };
   catalog.invalidateCatalog();
@@ -351,4 +355,65 @@ test('autonomous Démo agent: attached files are placed on the canvas and the ph
   assert.match(text, /placer ton fichier joint sur le canevas/); assert.match(text, /« brief\.txt »/);
   if (withVideo) { assert.match(text, /1 fichier joint\*\* placé sur le canevas/); assert.match(text, /brief\.txt\*\* lu \(18 caractères\)/); assert.match(text, /ta photo en référence/); }
   await setMode({ mode: 'guided' });
+});
+
+test('chat model: a rate limit, a busy gateway or a dropped connection are retried and the run goes on', async () => {
+  await setMode({ mode: 'auto', budget: 5, autoMaxSteps: 40 });
+  process.env.FKM_CHAT_RETRY_WAITS = '0,0,0';
+  try {
+    replies = [
+      { __status: 429, __message: 'rate limit' },
+      { __throw: true },
+      { __status: 503, __retryAfter: 0 },
+      { content: 'Je lis.', tool_calls: [call('r1', 'read_canvas', {})] },
+      { content: 'Terminé malgré les coupures.' },
+    ];
+    const events = await runTurn({ message: 'Fais le projet' }, () => ({ summary: '1 nœud' }));
+    assert.equal(calls.filter((c) => c.path === '/v1/chat/completions').length, 5, '3 échecs repris + 2 réponses');
+    assert.equal(events.filter((e) => e.ev === 'info' && /nouvel essai/.test(e.data.text)).length, 3, 'l’utilisateur voit les nouveaux essais');
+    assert.equal(events.some((e) => e.ev === 'error'), false);
+    assert.equal(events.filter((e) => e.ev === 'end').at(-1).data.reason, 'done');
+    // retries used up: the run ends on the error (4 attempts = 1 + 3 pauses)
+    calls = []; replies = Array.from({ length: 6 }, () => ({ __status: 503 }));
+    const failed = await runTurn({ message: 'Encore' }, () => ({}));
+    assert.equal(calls.filter((c) => c.path === '/v1/chat/completions').length, 4);
+    assert.match(failed.find((e) => e.ev === 'error').data.message, /GoodAPI 503/);
+    assert.equal(failed.filter((e) => e.ev === 'end').at(-1).data.reason, 'error');
+    // a refused key is not a transient failure: no new try
+    calls = []; replies = [{ __status: 401, __message: 'invalid token' }, { content: 'jamais envoyé' }];
+    const refused = await runTurn({ message: 'Clé' }, () => ({}));
+    assert.equal(calls.filter((c) => c.path === '/v1/chat/completions').length, 1);
+    assert.match(refused.find((e) => e.ev === 'error').data.message, /401/);
+  } finally { delete process.env.FKM_CHAT_RETRY_WAITS; await setMode({ mode: 'guided' }); }
+});
+
+test('a tool result over the limit says it was cut (the model must not think it saw everything)', async () => {
+  await setMode({ mode: 'guided', maxSteps: 8 });
+  replies = [{ content: '', tool_calls: [call('big1', 'read_canvas', {})] }, { content: 'ok' }];
+  const events = await runTurn({ message: 'gros canevas' }, () => ({ blob: 'x'.repeat(30000) }));
+  const conv = agent.getConversation(events.find((e) => e.ev === 'start').data.conversationId);
+  const t = conv.messages.find((m) => m.tool_call_id === 'big1').content;
+  assert.ok(t.length < 20100, `taille ${t.length}`);
+  assert.match(t, /résultat coupé : 30\d{3} caractères au total/);
+});
+
+test('history sent to the model: the latest canvas read stays whole (the old 8 000-character cut hid links and last nodes), older ones shrink', async () => {
+  await setMode({ mode: 'guided', maxSteps: 8 });
+  const big = (tag) => ({ canvas: { id: 'cv' }, nodes: Array.from({ length: 60 }, (_, i) => ({ id: `${tag}${i}`, prompt: 'p'.repeat(150) })), edges: ['a>b:identity'], summary: tag });
+  const size = JSON.stringify(big('T1_')).length;
+  assert.ok(size > 8000 && size < 16000, `taille de test ${size}`);
+  replies = [
+    { content: '', tool_calls: [call('q1', 'read_canvas', {})] },
+    { content: '', tool_calls: [call('q2', 'read_canvas', {})] },
+    { content: '', tool_calls: [call('q3', 'read_canvas', { nodeId: '@A' })] },
+    { content: 'Fini.' },
+  ];
+  let n = 0;
+  await runTurn({ message: 'Relis plusieurs fois' }, (d) => (d.args.nodeId ? { node: { id: 'A' }, summary: 'détail' } : big(`T${++n}_`)));
+  const sent = calls.filter((c) => c.path === '/v1/chat/completions').map((c) => c.body).at(-1).messages;
+  const byId = Object.fromEntries(sent.filter((m) => m.role === 'tool').map((m) => [m.tool_call_id, m.content]));
+  assert.ok(byId.q1.length < 1700 && /lecture plus ancienne/.test(byId.q1), 'old full read: a stub');
+  assert.equal(byId.q2.length, size, 'the latest full read is complete, whatever the 8 000 old limit');
+  assert.ok(byId.q3.includes('détail'), 'a one-node read does not push the full read out');
+  await setMode({ mode: 'guided', maxSteps: 8 });
 });
