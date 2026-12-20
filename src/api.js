@@ -118,4 +118,5 @@ export const API = {
   deleteAgentConversation: (id) => call('DELETE', `/api/agent/conversations/${id}`),
   agentToolResult: (runId, callId, result) => call('POST', `/api/agent/runs/${runId}/tool-result`, { callId, result }),
   stopAgent: (runId) => call('POST', `/api/agent/runs/${runId}/stop`),
+  agentRunMessage: (runId, text) => call('POST', `/api/agent/runs/${runId}/message`, { text }),
 };

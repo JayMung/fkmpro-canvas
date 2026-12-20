@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Image as ImageIcon, Video, Type, Plus, X, ArrowRight, Clapperboard, ImagePlus, PenLine, Boxes, ChevronLeft, ChevronRight, Wand2, Zap } from 'lucide-react';
-import { useApp, prefs, toast, confirmDialog } from '../store.js';
+import { useApp, prefs, toast, confirmDialog, setDirtyPage } from '../store.js';
 import { API } from '../api.js';
 import { go } from '../router.js';
 import { ModelPicker, SpecPicker } from '../pickers.jsx';
@@ -43,6 +43,9 @@ export default function CreatePage() {
   const carousel = useRef(null);
   const textRef = useRef(null);
   const starting = useRef(false); // a double click or a held Ctrl+Entrée must not create two paid jobs
+  // a prompt being typed is not saved anywhere: the agent asks before taking the user to its canvas
+  useEffect(() => { setDirtyPage(prompt.trim() || files.length ? 'Créer' : null); }, [prompt, files.length]);
+  useEffect(() => () => setDirtyPage(null), []);
 
   const model = pickModel(catalog, kind, modelIds[kind], settings?.defaults);
   const params = useMemo(() => defaultParams(kind, model, paramsBy[kind]), [kind, model, paramsBy]);

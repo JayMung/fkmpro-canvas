@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, XCircle, FolderOpen, RefreshCw, KeyRound, PlugZap, HardDrive, ShieldCheck, Bot } from 'lucide-react';
+import { CheckCircle2, XCircle, FolderOpen, RefreshCw, KeyRound, PlugZap, HardDrive, ShieldCheck, Bot, Zap, ListChecks } from 'lucide-react';
 import { API } from '../api.js';
-import { useApp, loadCatalog, loadSettings, toast, setState } from '../store.js';
+import { useApp, loadCatalog, loadSettings, toast, setState, setDirtyPage } from '../store.js';
 import { ModelPicker } from '../pickers.jsx';
 import { Spinner } from '../ui.jsx';
 import { cx, fmtBytes } from '../util.js';
+
+// How the agent works (autonomous with a budget per request, or step by step), as the settings say.
+const agentModeOf = (s) => ({ mode: s?.agent?.mode === 'guided' ? 'guided' : 'auto', budget: s?.agent?.budget ?? 5, autoMaxSteps: s?.agent?.autoMaxSteps || 150 });
 
 function SecretRow({ label, info, value, onChange, placeholder }) {
   return (
@@ -31,6 +34,7 @@ export default function SettingsPage() {
   const catalog = useApp('catalog');
   const [form, setForm] = useState(null);
   const savedRef = useRef(null); // form as saved, kept from the first change until the next save
+  const agentInit = useRef(null); // agent mode / budget / steps as loaded (see below)
   const [tests, setTests] = useState({});
   const [stats, setStats] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -46,12 +50,25 @@ export default function SettingsPage() {
       keys: { image: { file: g.keys.image.file, key: '' }, text: { file: g.keys.text.file, key: '' }, video: { file: g.keys.video.file, key: '' } },
       guaguEnabled: gu.enabled, guaguBase: gu.baseUrl, guaguKey: { file: gu.key.file, key: '' },
       demoEnabled: settings.providers.demo.enabled,
-      agent: { modelId: settings.agent?.modelId || 'goodapi:gpt-5.6-terra', roots: (settings.agent?.roots || []).join('\n'), confirmGenerations: settings.agent?.confirmGenerations !== false, maxSteps: settings.agent?.maxSteps || 16, userName: settings.agent?.userName || '', about: settings.agent?.about || '' },
+      agent: { modelId: settings.agent?.modelId || 'goodapi:gpt-5.6-terra', roots: (settings.agent?.roots || []).join('\n'), ...agentModeOf(settings), confirmGenerations: settings.agent?.confirmGenerations !== false, maxSteps: settings.agent?.maxSteps || 16, userName: settings.agent?.userName || '', about: settings.agent?.about || '' },
       place: settings.place || '',
       storage: (() => { const st = settings.storage || {}; return { enabled: !!st.enabled, endpoint: st.endpoint || '', region: st.region || 'auto', bucket: st.bucket || '', pathStyle: st.pathStyle !== false, prefix: st.prefix || 'fkm-refs/', expiresMinutes: st.expiresMinutes || 360, deleteAfter: st.deleteAfter !== false, accessKeyId: { file: st.accessKeyId?.file || '', key: '' }, secretAccessKey: { file: st.secretAccessKey?.file || '', key: '' } }; })(),
       defaults: { ...settings.defaults }, confirmAbove: settings.confirmAbove, concurrency: { ...settings.concurrency },
     });
+    agentInit.current = agentModeOf(settings);
   }, [settings, form]);
+  // Mode and budget may also change from the agent panel: followed here unless edited on this page (and only
+  // sent on save when edited here, so an open page never puts back an old value).
+  useEffect(() => {
+    const now = settings && agentModeOf(settings); const ai = agentInit.current;
+    if (!form || !now || !ai || (now.mode === ai.mode && now.budget === ai.budget && now.autoMaxSteps === ai.autoMaxSteps)) return;
+    setForm((f) => ({ ...f, agent: { ...f.agent, ...(f.agent.mode === ai.mode ? { mode: now.mode } : {}), ...(String(f.agent.budget) === String(ai.budget) ? { budget: now.budget } : {}), ...(String(f.agent.autoMaxSteps) === String(ai.autoMaxSteps) ? { autoMaxSteps: now.autoMaxSteps } : {}) } }));
+    agentInit.current = now;
+  }, [settings]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const unsavedNow = !!form && savedRef.current !== null && savedRef.current !== JSON.stringify(form);
+  useEffect(() => { setDirtyPage(unsavedNow ? 'Paramètres' : null); }, [unsavedNow]);
+  useEffect(() => () => setDirtyPage(null), []);
 
   if (!form) return <div className="center pad40"><Spinner size={22} /></div>;
   const set = (p) => { savedRef.current ??= JSON.stringify(form); setForm((f) => ({ ...f, ...p })); };
@@ -68,7 +85,10 @@ export default function SettingsPage() {
           guagu: { enabled: form.guaguEnabled, baseUrl: form.guaguBase, key: keyPatch(form.guaguKey) },
           demo: { enabled: form.demoEnabled },
         },
-        agent: { modelId: form.agent.modelId, roots: form.agent.roots.split(/\r?\n/).map((x) => x.trim()).filter(Boolean), confirmGenerations: form.agent.confirmGenerations, maxSteps: Number(form.agent.maxSteps) || 16, userName: form.agent.userName, about: form.agent.about },
+        agent: { modelId: form.agent.modelId, roots: form.agent.roots.split(/\r?\n/).map((x) => x.trim()).filter(Boolean), confirmGenerations: form.agent.confirmGenerations, maxSteps: Number(form.agent.maxSteps) || 16, userName: form.agent.userName, about: form.agent.about,
+          ...(form.agent.mode !== agentInit.current?.mode ? { mode: form.agent.mode } : {}),
+          ...(String(form.agent.budget).trim() !== '' && Number.isFinite(Number(String(form.agent.budget).replace(',', '.'))) && String(form.agent.budget) !== String(agentInit.current?.budget) ? { budget: Number(String(form.agent.budget).replace(',', '.')) } : {}),
+          ...(String(form.agent.autoMaxSteps) !== String(agentInit.current?.autoMaxSteps) ? { autoMaxSteps: Number(form.agent.autoMaxSteps) || 150 } : {}) },
         place: form.place,
         storage: { ...form.storage, expiresMinutes: Number(form.storage.expiresMinutes), accessKeyId: keyPatch(form.storage.accessKeyId), secretAccessKey: keyPatch(form.storage.secretAccessKey) },
         defaults: form.defaults, confirmAbove: Number(form.confirmAbove), concurrency: form.concurrency,
@@ -116,7 +136,25 @@ export default function SettingsPage() {
       </section>
 
       <section className="card">
-        <div className="card-head"><div><h2><Bot size={18} /> Agent IA</h2><p className="muted">Le chat de l’application (bouton « Agent » ou touche A) : il utilise tes modèles de chat GoodAPI (GPT, Claude, Muse…), crée et relie des nœuds, prépare des scènes, lance des générations <b>après ta confirmation</b>, et lit / importe des fichiers <b>uniquement</b> dans les dossiers ci-dessous (jamais de suppression, d’écriture ni de commande ; les fichiers de clés restent inaccessibles).</p></div></div>
+        <div className="card-head"><div><h2><Bot size={18} /> Agent IA</h2><p className="muted">Le chat de l’application (bouton « Agent » ou touche A) : il utilise tes modèles de chat GoodAPI (GPT, Claude, Muse…), crée et relie des nœuds, prépare des scènes, lance des générations <b>selon le mode choisi ci-dessous</b>, et lit / importe des fichiers <b>uniquement</b> dans les dossiers ci-dessous (jamais de suppression, d’écriture ni de commande ; les fichiers de clés restent inaccessibles).</p></div></div>
+        <div className="agent-modes">
+          <label className={cx('agent-mode-card', form.agent.mode === 'auto' && 'on')}><input type="radio" name="agent-mode" checked={form.agent.mode === 'auto'} onChange={() => set({ agent: { ...form.agent, mode: 'auto' } })} />
+            <span><b><Zap size={14} /> Autonome</b>L’agent réalise ta demande de bout en bout : il crée les nœuds, lance les générations, attend les résultats et enchaîne les étapes, sans te redemander. Tu peux lui écrire pendant qu’il travaille ; il ne te pose une question que s’il lui manque une information indispensable ou si le budget est atteint.</span></label>
+          <label className={cx('agent-mode-card', form.agent.mode === 'guided' && 'on')}><input type="radio" name="agent-mode" checked={form.agent.mode === 'guided'} onChange={() => set({ agent: { ...form.agent, mode: 'guided' } })} />
+            <span><b><ListChecks size={14} /> Pas à pas</b>L’agent prépare et te demande avant chaque génération ; il s’arrête après quelques étapes.</span></label>
+        </div>
+        {form.agent.mode === 'auto' ? (
+          <div className="row gap12 wrap">
+            <label className="field inline"><span>Budget par demande</span><input className="input num" type="number" min="0" max="1000" step="0.5" value={form.agent.budget} onChange={(e) => set({ agent: { ...form.agent, budget: e.target.value } })} /><span>cr</span></label>
+            <label className="field inline"><span>Étapes max par demande</span><input className="input num" type="number" min="20" max="400" value={form.agent.autoMaxSteps} onChange={(e) => set({ agent: { ...form.agent, autoMaxSteps: e.target.value } })} /></label>
+            <p className="muted tiny agent-mode-help">Budget = générations lancées + chat de la demande. Dans cette limite, l’agent lance ses générations sans te demander ; au-delà, il te pose une seule question : prolonger ou s’arrêter et résumer. 0 = il te demande avant chaque image ou vidéo payante (le chat et les nœuds texte restent facturés au token, limités par le nombre d’étapes). Un prix inconnu demande toujours ton accord.</p>
+          </div>
+        ) : (
+          <div className="row gap12 wrap">
+            <label className="field inline"><span>Étapes max par demande</span><input className="input num" type="number" min="4" max="40" value={form.agent.maxSteps} onChange={(e) => set({ agent: { ...form.agent, maxSteps: e.target.value } })} /></label>
+            <label className="row gap6"><input type="checkbox" checked={form.agent.confirmGenerations} onChange={(e) => set({ agent: { ...form.agent, confirmGenerations: e.target.checked } })} />Toujours me demander avant une génération lancée par l’agent (sinon : même règle que le seuil de confirmation ci-dessous)</label>
+          </div>
+        )}
         <div className="row gap12 wrap">
           <label className="field"><span>Modèle par défaut</span>
             <select className="input" value={form.agent.modelId} onChange={(e) => set({ agent: { ...form.agent, modelId: e.target.value } })}>
@@ -125,9 +163,7 @@ export default function SettingsPage() {
             </select></label>
           <label className="field inline"><span>Ton prénom (l’agent s’adresse à toi)</span><input className="input" maxLength={60} value={form.agent.userName} placeholder="facultatif" onChange={(e) => set({ agent: { ...form.agent, userName: e.target.value } })} /></label>
           <label className="field inline grow"><span>Contexte (activité, ville…)</span><input className="input wide" maxLength={200} value={form.agent.about} placeholder="ex. studio d’architecture à Lyon" onChange={(e) => set({ agent: { ...form.agent, about: e.target.value } })} /></label>
-          <label className="field inline"><span>Étapes max par demande</span><input className="input num" type="number" min="4" max="40" value={form.agent.maxSteps} onChange={(e) => set({ agent: { ...form.agent, maxSteps: e.target.value } })} /></label>
         </div>
-        <label className="row gap6"><input type="checkbox" checked={form.agent.confirmGenerations} onChange={(e) => set({ agent: { ...form.agent, confirmGenerations: e.target.checked } })} />Toujours me demander avant une génération lancée par l’agent (sinon : même règle que le seuil de confirmation ci-dessous)</label>
         <label className="field"><span>Dossiers du PC accessibles à l’agent (un par ligne, lecture et import seulement)</span>
           <textarea className="input" rows={5} value={form.agent.roots} onChange={(e) => set({ agent: { ...form.agent, roots: e.target.value } })} placeholder={'C:\\Users\\…\\Pictures\nD:\\Projets'} spellCheck={false} /></label>
         <p className="muted tiny">Vide = Documents, Images, Vidéos, Téléchargements et Bureau. Les dossiers système (Windows, Program Files, AppData) sont refusés ; les fichiers cachés et les fichiers de clés ne sont jamais lisibles. Le chat est facturé au token par GoodAPI (sauf « Démo agent ») : le coût de chaque réponse s’affiche dans le panneau. Les <b>skills</b> (procédures réutilisables, tag <code>/nom</code>) se gèrent avec le bouton ≡ du panneau Agent ; ils sont enregistrés dans data/skills.</p>

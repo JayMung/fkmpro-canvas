@@ -342,9 +342,9 @@ export default { name: 'goodapi', label: 'GoodAPI', catalog, image, text, video,
 // -------------------------------------------------------------------- agent chat (tools, streaming)
 // OpenAI-compatible chat with function calling, streamed: text deltas go to onDelta, tool calls are
 // rebuilt from their fragments. Falls back to a non-streamed answer when the gateway sends plain JSON.
-export async function chatStream({ model, messages, tools, keyRole = 'text', signal, onDelta, maxTokens = 4096, timeoutMs = 300000 }) {
+export async function chatStream({ model, messages, tools, toolChoice = 'auto', keyRole = 'text', signal, onDelta, maxTokens = 4096, timeoutMs = 300000 }) {
   const key = creds(keyRole);
-  let body = { model, messages, ...(tools?.length ? { tools, tool_choice: 'auto' } : {}), stream: true, stream_options: { include_usage: true }, max_tokens: maxTokens };
+  let body = { model, messages, ...(tools?.length ? { tools, tool_choice: toolChoice } : {}), stream: true, stream_options: { include_usage: true }, max_tokens: maxTokens };
   for (let attempt = 1; ; attempt++) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error('délai dépassé')), timeoutMs);

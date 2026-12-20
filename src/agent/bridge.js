@@ -12,7 +12,7 @@ export function onCanvasChange(l) { listeners.add(l); return () => listeners.del
 export async function waitForCanvas(id, ms = 20000) {
   const t0 = Date.now();
   while (Date.now() - t0 < ms) { if (current?.canvasId === id) return current; await new Promise((r) => setTimeout(r, 200)); }
-  return null;
+  return current?.canvasId === id ? current : null; // last look (timers are slowed in a background tab)
 }
 // Nodes created by the agent in this window: it may delete them without asking again.
 export const agentCreated = new Set();

@@ -2,10 +2,12 @@
 // user's own models; its canvas actions are executed here, by the open editor, through the bridge.
 // Skills: "/nom" in a message (autocomplete on "/"), or pinned to the open canvas. Attachments: paperclip,
 // drag and drop, or paste (images, videos, audios, PDF, Word, text files).
+// Modes: « Autonome » (default) carries a request through from start to finish within a budget per request — the
+// user may write to it while it works; « Pas à pas » asks before every generation.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, X, Send, Square, Plus, History, Trash2, Wrench, CheckCircle2, XCircle, Loader2, Sparkles, FolderOpen, Coins, ChevronDown, Pencil, ScrollText, Paperclip, Pin, Image as ImageIcon, Film, Music, FileText, FileType2, AlertTriangle } from 'lucide-react';
+import { Bot, X, Send, Square, Plus, History, Trash2, Wrench, CheckCircle2, XCircle, Loader2, Sparkles, FolderOpen, Coins, ChevronDown, Pencil, ScrollText, Paperclip, Pin, Image as ImageIcon, Film, Music, FileText, FileType2, AlertTriangle, Zap, ListChecks, Info, Clock } from 'lucide-react';
 import { API, streamPost } from '../api.js';
-import { useApp, setState, toast, confirmDialog, prefs } from '../store.js';
+import { useApp, setState, getState, toast, confirmDialog, prefs } from '../store.js';
 import { go } from '../router.js';
 import { Popover } from '../ui.jsx';
 import { cx, fmtNum, relTime, fmtBytes } from '../util.js';
@@ -19,12 +21,22 @@ const TOOL_FR = {
   list_canvases: 'Liste des canevas', list_models: 'Modèles', estimate_video: 'Aperçu gratuit', get_jobs: 'Suivi des générations', wait_jobs: 'Attente des générations', get_balances: 'Soldes', search_library: 'Bibliothèque', look_at: 'Regarde une image', video_tool: 'Outil vidéo', list_continuity: 'Fiches de continuité', save_continuity_sheet: 'Fiche de continuité', list_pc_folder: 'Dossier du PC', read_pc_text_file: 'Lecture d’un fichier', import_pc_file: 'Import depuis le PC',
   list_skills: 'Skills', use_skill: 'Skill activé', save_skill: 'Enregistrement d’un skill',
 };
-const SUGGESTIONS = [
-  'Lis le canevas et propose 4 plans pour une pub de 30 s sur ce produit.',
-  'Importe les 3 dernières photos de mon dossier Images et crée un nœud pour chacune.',
-  'Prépare la scène de Noël : Rayane, Anaëlle, Gad et Nana dans le salon, vidéo 16:9, sans lancer la génération.',
-  'Combien coûterait un film de 60 s avec Wan 4 chez Guagu, et quel est mon solde ?',
-];
+const SUGGESTIONS = {
+  auto: [
+    'Crée une pub de 15 s pour ce produit : 3 images clés puis 3 plans vidéo de 5 s, format 9:16.',
+    'Importe les 3 dernières photos de mon dossier Images, place-les et fais de chacune une vidéo de 5 s.',
+    'Fais une affiche de Noël pour un restaurant à Lubumbashi, en 2 variantes.',
+    'Combien coûterait un film de 60 s avec Wan 4 chez Guagu, et quel est mon solde ?',
+  ],
+  guided: [
+    'Lis le canevas et propose 4 plans pour une pub de 30 s sur ce produit.',
+    'Importe les 3 dernières photos de mon dossier Images et crée un nœud pour chacune.',
+    'Prépare la scène de Noël : Rayane, Anaëlle, Gad et Nana dans le salon, vidéo 16:9, sans lancer la génération.',
+    'Combien coûterait un film de 60 s avec Wan 4 chez Guagu, et quel est mon solde ?',
+  ],
+};
+// Client tools that act on the open canvas (the agent's own canvas: the app goes back to it if needed).
+const CANVAS_TOOLS = new Set(['read_canvas', 'add_node', 'update_node', 'connect', 'disconnect', 'delete_nodes', 'generate', 'continue_scene', 'focus_node']);
 const KIND_ICON = { image: ImageIcon, video: Film, audio: Music, pdf: FileType2, docx: FileText, text: FileText };
 const MAX_ATTS = 10;
 const fold = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
@@ -77,7 +89,7 @@ function AttChip({ a, onRemove }) {
 function toItems(messages = []) {
   const items = []; const byCall = new Map();
   for (const m of messages) {
-    if (m.role === 'user' && !m.ui?.fromTool) items.push({ kind: 'user', text: typeof m.content === 'string' ? m.content : '', atts: (m.attachments || []).map((t) => ({ ...t, pageImages: t.pageAssets?.length || 0 })) });
+    if (m.role === 'user' && !m.ui?.fromTool) items.push({ kind: 'user', text: typeof m.content === 'string' ? m.content : '', ...(m.ui?.during ? { during: true } : {}), atts: (m.attachments || []).map((t) => ({ ...t, pageImages: t.pageAssets?.length || 0 })) });
     else if (m.role === 'assistant') {
       if (m.content) items.push({ kind: 'assistant', text: m.content });
       for (const tc of m.tool_calls || []) { let a = {}; try { a = JSON.parse(tc.function?.arguments || '{}'); } catch { /* raw */ } const it = { kind: 'tool', id: tc.id, name: tc.function?.name, args: a, state: 'done' }; byCall.set(tc.id, it); items.push(it); }
@@ -92,6 +104,7 @@ function toItems(messages = []) {
 export default function AgentPanel() {
   const open = useApp('agentOpen');
   const catalog = useApp('catalog');
+  const appSettings = useApp('settings');
   const [info, setInfo] = useState(null);
   const [modelId, setModelId] = useState(prefs.get('agent.model', null));
   const [convs, setConvs] = useState([]);
@@ -109,6 +122,15 @@ export default function AgentPanel() {
   const [atts, setAtts] = useState([]); const attsRef = useRef([]); attsRef.current = atts;
   const [drag, setDrag] = useState(false);
   const [, setTick] = useState(0);
+  const [runInfo, setRunInfo] = useState(null); // { mode, step, budget: { limit, gen, chat, left, jobs } } of the last request
+  const [modeOpen, setModeOpen] = useState(false); const modeBtn = useRef(null);
+  const [budgetDraft, setBudgetDraft] = useState('');
+  const convRef = useRef(null); convRef.current = convId;
+  const queued = useRef([]); // written as the agent finished: sent again as a new request (or put back)
+  const pendingNotes = useRef([]); // written during the run, posted, not read yet by the agent
+  const toolCtrls = useRef(new Map()); // actions in progress: aborted when the run stops or the server gives up
+  const sendRef = useRef(null);
+  const putBack = (texts) => { const t = texts.filter((x) => x && x.trim()); if (t.length) setText((cur) => [cur, ...t].filter((x) => x.trim()).join('\n\n')); };
   const scroller = useRef(null); const ta = useRef(null);
   useEffect(() => onCanvasChange(() => setTick((t) => t + 1)), []);
   useEffect(() => { if (open && !info) API.agentInfo().then(setInfo).catch(() => setInfo({ models: [], roots: [] })); }, [open, info, catalog]);
@@ -118,6 +140,23 @@ export default function AgentPanel() {
   useEffect(() => { scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' }); }, [items]);
   const models = info?.models || [];
   const model = models.find((m) => m.id === modelId) || models.find((m) => m.id === info?.defaultModel) || models[0] || null;
+  const mode = (appSettings?.agent?.mode ?? info?.mode) === 'guided' ? 'guided' : 'auto';
+  const budgetRaw = Number(appSettings?.agent?.budget ?? info?.budget);
+  const budget = Number.isFinite(budgetRaw) ? budgetRaw : 5;
+  // Mode and budget are app settings (also in Paramètres → Agent).
+  async function saveAgent(patch) {
+    try {
+      const next = await API.saveSettings({ agent: patch });
+      setState({ settings: next });
+      setInfo((i) => ({ ...(i || {}), mode: next.agent?.mode, budget: next.agent?.budget }));
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  const commitBudget = () => {
+    if (!modeOpen || budgetDraft === '') return;
+    const v = Number(String(budgetDraft).replace(',', '.'));
+    if (!Number.isFinite(v) || v < 0) { setBudgetDraft(String(budget)); toast('Budget : un nombre de crédits, 0 ou plus.', 'error'); return; }
+    if (Math.abs(v - budget) > 1e-9) saveAgent({ budget: v });
+  };
   const canvas = openCanvas();
   const known = useMemo(() => new Set(skills.filter((k) => !k.error).map((k) => k.slug)), [skills]);
   const titleOf = (slug) => skills.find((k) => k.slug === slug)?.title || slug;
@@ -132,7 +171,7 @@ export default function AgentPanel() {
   const patchLast = (fn) => setItems((list) => { const out = [...list]; for (let i = out.length - 1; i >= 0; i--) if (out[i].kind === 'assistant' && out[i].live) { out[i] = fn(out[i]); return out; } return [...out, fn({ kind: 'assistant', text: '', live: true })]; });
 
   // The agent proposes a skill: shown to the user, saved only if they confirm.
-  async function agentSaveSkill(a) {
+  async function agentSaveSkill(a, signal) {
     const slug = slugify(a.name || a.title || '');
     const cur = skillsRef.current.find((k) => k.slug === slug);
     const c = openCanvas();
@@ -140,32 +179,70 @@ export default function AgentPanel() {
     if (a.linkToCanvas && c?.canvasId) canvases.add(c.canvasId);
     const { skill, errors } = checkSkill({ slug, title: a.title, description: a.description, body: a.instructions, canvases: [...canvases] });
     if (errors.length) return { error: errors.join(' ') };
-    const ok = await confirmDialog({ title: cur ? `Remplacer le skill /${slug} ?` : `Enregistrer le skill /${slug} ?`, message: <SkillPreview skill={skill} replacing={!!cur} canvasName={a.linkToCanvas && c ? c.name() : null} />, confirmLabel: cur ? 'Remplacer' : 'Enregistrer', initialFocus: 'cancel' });
-    if (!ok) return { cancelled: true, summary: 'Refusé par l’utilisateur : skill non enregistré.' };
+    const ok = await confirmDialog({ title: cur ? `Remplacer le skill /${slug} ?` : `Enregistrer le skill /${slug} ?`, message: <SkillPreview skill={skill} replacing={!!cur} canvasName={a.linkToCanvas && c ? c.name() : null} />, confirmLabel: cur ? 'Remplacer' : 'Enregistrer', initialFocus: 'cancel', signal });
+    if (!ok || signal?.aborted) return { cancelled: true, summary: 'Refusé par l’utilisateur : skill non enregistré.' };
     const saved = cur ? await API.updateSkill(slug, skill) : await API.createSkill(skill);
     loadSkills();
     return { ok: true, slug: saved.slug, summary: `Skill /${saved.slug} ${cur ? 'remplacé' : 'enregistré'}` };
   }
 
+  // Autonomous mode: the request's budget is used up — the one question of the run.
+  async function askBudget(a, signal) {
+    const ok = await confirmDialog({
+      title: 'Budget de la demande atteint',
+      message: `L’agent a engagé ${fmtNum(a.gen || 0)} cr de générations${a.jobs ? ` (${a.jobs} lancée${a.jobs > 1 ? 's' : ''})` : ''} et ${fmtNum(a.chat || 0)} cr de chat, sur ${fmtNum(a.limit || 0)} cr prévus pour cette demande. Lui accorder ${fmtNum(a.extend)} cr de plus pour terminer ? Sinon il s’arrête et te résume ce qui est fait.`,
+      confirmLabel: `+${fmtNum(a.extend)} cr, continuer`, cancelLabel: 'Arrêter et résumer', initialFocus: 'none', signal,
+    });
+    return ok ? { extend: a.extend } : { stop: true };
+  }
+
+  // Taking the user to the agent's canvas from a page with unsaved work (typed prompt, settings): asked first.
+  const STAY = { error: 'L’utilisateur finit une page non enregistrée et préfère y rester : arrête-toi ici et résume ce qui est fait, il te relancera.' };
+  async function leaveOk(signal) {
+    const page = getState().dirtyPage;
+    if (!page) return true;
+    return confirmDialog({ title: 'L’agent a besoin de son canevas', message: `La page « ${page} » contient des modifications non enregistrées. La quitter pour que l’agent continue ?`, confirmLabel: 'Quitter la page', cancelLabel: 'Rester ici', initialFocus: 'cancel', signal });
+  }
+
   // Canvas tools are run here (the editor is the only writer of the canvas); navigation and skills too.
+  // Each action has its own signal: aborted when the run stops or the server stops waiting — its questions close,
+  // and an old answer never launches anything.
   async function runClientTool(runId, ev) {
+    const tc = new AbortController(); toolCtrls.current.set(ev.id, tc);
+    const signal = tc.signal;
     let result;
     try {
-      if (ev.name === 'open_canvas' || ev.name === 'create_canvas') {
+      if (ev.name === '__budget') {
+        result = await askBudget(ev.args || {}, signal);
+      } else if ((ev.name === 'open_canvas' || ev.name === 'create_canvas') && !(await leaveOk(signal))) {
+        result = STAY;
+      } else if (ev.name === 'open_canvas' || ev.name === 'create_canvas') {
         let id = ev.args.canvasId;
         if (ev.name === 'create_canvas') { const c = await API.createCanvas({ name: String(ev.args.name || 'Canevas de l’agent').slice(0, 80) }); id = c.id; }
         go(`/canvas/${id}`);
         const c = await waitForCanvas(id);
         result = c ? { canvasId: id, name: c.name(), summary: `Canevas « ${c.name()} » ouvert` } : { error: 'Le canevas ne s’est pas ouvert.' };
       } else if (ev.name === 'save_skill') {
-        result = await agentSaveSkill(ev.args || {});
+        result = await agentSaveSkill(ev.args || {}, signal);
       } else {
-        const c = openCanvas();
+        let c = openCanvas();
+        // The agent works on the canvas of its conversation, never on another one opened meanwhile: back to it.
+        if (ev.canvasId && CANVAS_TOOLS.has(ev.name) && c?.canvasId !== ev.canvasId) {
+          if (!(await leaveOk(signal))) result = STAY;
+          else {
+            toast('L’agent revient sur le canevas de son projet pour continuer.', 'info', 3500);
+            go(`/canvas/${ev.canvasId}`);
+            c = await waitForCanvas(ev.canvasId);
+            if (!c) result = { error: 'Le canevas du projet ne s’est pas rouvert : utilise open_canvas.' };
+          }
+        }
         const h = c?.handlers?.[ev.name];
-        if (!h) result = { error: 'Aucun canevas ouvert : utilise open_canvas ou create_canvas.' };
-        else result = await h(ev.args || {});
+        if (result) { /* already answered */ } else if (signal.aborted) result = { error: 'Agent arrêté.' };
+        else if (!h) result = { error: 'Aucun canevas ouvert : utilise open_canvas ou create_canvas.' };
+        else result = await h(ev.args || {}, { mode: ev.mode, budgetLeft: ev.budgetLeft, signal });
       }
-    } catch (e) { result = { error: e.message || String(e) }; }
+    } catch (e) { result = { error: e.message || String(e) }; } finally { toolCtrls.current.delete(ev.id); }
+    if (signal.aborted) return; // the run stopped or gave up on this action: nobody waits for this answer
     try { await API.agentToolResult(runId, ev.id, result); } catch { /* run already stopped */ }
   }
 
@@ -188,31 +265,67 @@ export default function AgentPanel() {
   const working = atts.some((a) => a.status === 'work');
   const ready = atts.filter((a) => a.status === 'ready');
 
+  // A message written while the agent works: read at its next step (it adapts its plan). If it has just finished,
+  // the message leaves as a new request.
+  async function intervene() {
+    const t = text.trim();
+    if (!t) return;
+    if (atts.length) toast('Les pièces jointes partiront avec ta prochaine demande, quand l’agent aura fini.', 'info');
+    setText(''); setAc(null);
+    const mark = (p) => setItems((l) => { const i = l.findLastIndex((it) => it.kind === 'user' && it.pending && it.text === t); if (i < 0) return l; const out = [...l]; out[i] = { ...out[i], ...p }; return out; });
+    setItems((l) => [...l, { kind: 'user', text: t, during: true, pending: true }]);
+    const runId = run?.runId;
+    if (!runId) { queued.current.push(t); mark({ pending: false, queued: true }); return; }
+    pendingNotes.current.push(t);
+    try { await API.agentRunMessage(runId, t); }
+    catch (e) {
+      const i = pendingNotes.current.indexOf(t); if (i >= 0) pendingNotes.current.splice(i, 1);
+      if (e.status === 404 && sendingNow.current) { queued.current.push(t); mark({ pending: false, queued: true }); } // finishing: handled at the end
+      else {
+        setItems((l) => l.filter((it) => !(it.kind === 'user' && it.during && it.text === t && (it.pending || it.queued))));
+        putBack([t]);
+        toast(e.status === 404 ? 'L’agent venait de finir : ton message est remis dans la zone de saisie.' : e.message, e.status === 404 ? 'info' : 'error');
+      }
+    }
+  }
+
   const sendingNow = useRef(false);
   async function send(msg) {
+    if (run && msg === undefined) { intervene(); return; }
     const message = (msg ?? text).trim();
-    if ((!message && !ready.length) || run || sendingNow.current) return;
-    if (working) { toast('Attends la fin de la préparation des pièces jointes.', 'info'); return; }
-    if (!model) { toast('Aucun modèle de chat disponible : vérifie la clé texte GoodAPI dans Paramètres.', 'error'); return; }
+    const bail = () => { if (msg !== undefined && message) putBack([message]); }; // a message sent for the user is never lost
+    if ((!message && !ready.length) || run || sendingNow.current) { bail(); return; }
+    if (working) { toast('Attends la fin de la préparation des pièces jointes.', 'info'); bail(); return; }
+    if (!model) { toast('Aucun modèle de chat disponible : vérifie la clé texte GoodAPI dans Paramètres.', 'error'); bail(); return; }
     const sentAtts = msg === undefined ? ready : [];
     const keepText = text; const keepAtts = atts;
     if (msg === undefined) { setText(''); setAtts([]); }
     setAc(null);
     setItems((l) => [...l, { kind: 'user', text: message || (sentAtts.length > 1 ? 'Voici des fichiers.' : 'Voici un fichier.'), atts: sentAtts.map((a) => a.view) }]);
-    setUsage(null);
+    setUsage(null); setRunInfo(null);
     const ctrl = new AbortController();
-    const state = { runId: null };
+    const state = { runId: null, endReason: null };
     sendingNow.current = true;
     setRun({ ctrl });
     const c = openCanvas();
     try {
-      await streamPost('/api/agent/runs', { conversationId: convId, message, modelId: model.id, canvasId: c?.canvasId, canvasName: c?.name?.(), selection: c?.selection?.() || [], attachments: sentAtts.map((a) => a.payload) }, (name, d) => {
-        if (name === 'start') { state.runId = d.runId; setConvId(d.conversationId); setRun({ ctrl, runId: d.runId }); setTagged((d.skills || []).filter((k) => k.why === 'tag').map((k) => k.slug)); }
+      await streamPost('/api/agent/runs', { conversationId: convRef.current, message, modelId: model.id, canvasId: c?.canvasId, canvasName: c?.name?.(), selection: c?.selection?.() || [], attachments: sentAtts.map((a) => a.payload) }, (name, d) => {
+        if (name === 'start') { state.runId = d.runId; setConvId(d.conversationId); setRun({ ctrl, runId: d.runId }); setTagged((d.skills || []).filter((k) => k.why === 'tag').map((k) => k.slug)); setRunInfo({ mode: d.mode, step: 0, budget: d.budget }); }
+        else if (name === 'thinking') setRunInfo((r) => ({ ...(r || {}), step: d.step }));
+        else if (name === 'budget') setRunInfo((r) => ({ ...(r || {}), budget: d }));
+        else if (name === 'note') { // read by the agent
+          const k = pendingNotes.current.indexOf(d.text); if (k >= 0) pendingNotes.current.splice(k, 1);
+          setItems((l) => { const i = l.findIndex((it) => it.kind === 'user' && it.pending && it.text === d.text); if (i < 0) return l; const out = [...l]; out[i] = { ...out[i], pending: false }; return out; });
+        }
+        else if (name === 'info') setItems((l) => [...l, { kind: 'info', text: d.text }]);
+        else if (name === 'unread') { for (const t of d.texts || []) { const i = pendingNotes.current.indexOf(t); if (i >= 0) pendingNotes.current.splice(i, 1); } queued.current.push(...(d.texts || [])); setItems((l) => l.map((it) => (it.kind === 'user' && it.pending && (d.texts || []).includes(it.text) ? { ...it, pending: false, queued: true } : it))); }
         else if (name === 'skills') setTagged((d.skills || []).filter((k) => k.why === 'tag').map((k) => k.slug));
         else if (name === 'delta') patchLast((it) => ({ ...it, text: it.text + d.text }));
         else if (name === 'assistant_end') setItems((l) => l.map((it) => (it.live ? { ...it, live: false } : it)).filter((it) => it.kind !== 'assistant' || it.text.trim()));
         else if (name === 'tool') setItems((l) => [...l, { kind: 'tool', id: d.id, name: d.name, args: d.args, state: 'run' }]);
         else if (name === 'client_tool') runClientTool(d.runId, d);
+        else if (name === 'client_tool_expired') toolCtrls.current.get(d.id)?.abort();
+        else if (name === 'end') state.endReason = d.reason;
         else if (name === 'tool_result') setItems((l) => l.map((it) => (it.kind === 'tool' && it.id === d.id ? { ...it, state: 'done', ok: d.ok, summary: d.summary } : it)));
         else if (name === 'usage') setUsage(d);
         else if (name === 'error') setItems((l) => [...l, { kind: 'error', text: d.message }]);
@@ -225,18 +338,29 @@ export default function AgentPanel() {
       setRun(null);
       setItems((l) => l.map((it) => (it.live ? { ...it, live: false } : it.kind === 'tool' && it.state === 'run' ? { ...it, state: 'done', ok: false, summary: 'interrompu' } : it)));
       loadConvs();
+      for (const tc of toolCtrls.current.values()) tc.abort(); // questions still open for this run close
+      toolCtrls.current.clear();
+      // Messages the agent did not read: a new request when it finished normally; back in the input when it was
+      // stopped (by the user, the budget, the step limit or an error), so that nothing starts spending again.
+      const left = [...pendingNotes.current.splice(0), ...queued.current.splice(0)];
+      if (left.length) {
+        setItems((l) => l.filter((it) => !(it.kind === 'user' && it.during && (it.pending || it.queued))));
+        if (!ctrl.signal.aborted && state.endReason === 'done') setTimeout(() => (sendingNow.current ? putBack([left.join('\n\n')]) : sendRef.current?.(left.join('\n\n'))), 60);
+        else { putBack(left); if (!ctrl.signal.aborted) toast('L’agent s’est arrêté avant de lire ton message : il est remis dans la zone de saisie.', 'info', 6000); }
+      }
     }
   }
-  const stop = () => { if (run?.runId) API.stopAgent(run.runId).catch(() => {}); run?.ctrl.abort(); };
+  sendRef.current = send;
+  const stop = () => { for (const tc of toolCtrls.current.values()) tc.abort(); if (run?.runId) API.stopAgent(run.runId).catch(() => {}); run?.ctrl.abort(); };
   const openConv = async (id) => {
     setHistOpen(false);
     try {
       const c = await API.agentConversation(id);
-      setConvId(id); setItems(toItems(c.messages)); setUsage(c.cost ? { total: c.cost } : null); setTagged(c.skills || []);
+      setConvId(id); setItems(toItems(c.messages)); setUsage(c.cost ? { total: c.cost } : null); setTagged(c.skills || []); setRunInfo(null);
       if (c.modelId && models.some((m) => m.id === c.modelId)) setModelId(c.modelId);
     } catch (e) { toast(e.message, 'error'); }
   };
-  const newConv = () => { if (run) return; setConvId(null); setItems([]); setUsage(null); setTagged([]); setTimeout(() => ta.current?.focus(), 50); };
+  const newConv = () => { if (run) return; setConvId(null); setItems([]); setUsage(null); setTagged([]); setRunInfo(null); setTimeout(() => ta.current?.focus(), 50); };
   const delConv = async (id) => {
     if (!(await confirmDialog({ title: 'Supprimer la conversation', message: 'Cette conversation sera effacée (les nœuds et fichiers créés restent).', confirmLabel: 'Supprimer', danger: true }))) return;
     await API.deleteAgentConversation(id).catch(() => {}); if (id === convId) newConv(); loadConvs();
@@ -306,6 +430,17 @@ export default function AgentPanel() {
         {canvas ? <span>Canevas : <b>{canvas.name()}</b>{sel.length ? ` · ${sel.length} nœud${sel.length > 1 ? 's' : ''} sélectionné${sel.length > 1 ? 's' : ''}` : ''}</span> : <span className="muted">Aucun canevas ouvert — l’agent peut en ouvrir ou en créer un.</span>}
         {usage && <span className="agent-cost" title="Crédits GoodAPI consommés par le chat (mesurés sur le jeton texte)"><Coins size={12} />{usage.credits != null ? `${fmtNum(usage.credits)} cr · ` : ''}total {fmtNum(usage.total || 0)} cr</span>}
       </div>
+      {runInfo?.mode === 'auto' && runInfo.budget && (() => {
+        const b = runInfo.budget; const used = (b.gen || 0) + (b.chat || 0);
+        return (
+          <div className={cx('agent-run', run && 'on')} title="Mode autonome : crédits engagés par cette demande (générations lancées + chat mesuré sur le jeton texte)">
+            {run ? <Loader2 size={12} className="spin" /> : <Zap size={12} />}
+            <span>{run ? `Étape ${(runInfo.step || 0) + 1}` : 'Demande terminée'}</span>
+            <span className="muted">· {b.jobs || 0} génération{b.jobs > 1 ? 's' : ''} {fmtNum(b.gen || 0)} cr · chat {fmtNum(b.chat || 0)} cr</span>
+            {b.limit > 0 && <span className={cx('agent-run-budget', used >= b.limit && 'over')}><i style={{ width: `${Math.min(100, (used / b.limit) * 100)}%` }} />{fmtNum(used)} / {fmtNum(b.limit)} cr</span>}
+          </div>
+        );
+      })()}
       {activeChips.length > 0 && (
         <div className="agent-skills-on">
           <span className="muted">Skills actifs :</span>
@@ -321,16 +456,19 @@ export default function AgentPanel() {
         {!items.length && (
           <div className="agent-empty">
             <Sparkles size={22} />
-            <p>Demande-moi de créer des nœuds, préparer des scènes, importer tes fichiers, lancer des générations (tu confirmes toujours) ou calculer des coûts.</p>
-            {SUGGESTIONS.map((s) => <button key={s} type="button" className="agent-sugg" onClick={() => send(s)}>{s}</button>)}
+            {mode === 'auto'
+              ? <p>Donne-moi une idée, un prompt ou un projet : je le réalise <b>de bout en bout</b> — nœuds, images, vidéos, attente des résultats — sans te redemander à chaque étape, dans la limite de <b>{fmtNum(budget)} cr par demande</b>. Tu peux m’écrire pendant que je travaille.</p>
+              : <p>Demande-moi de créer des nœuds, préparer des scènes, importer tes fichiers, lancer des générations (tu confirmes chaque génération) ou calculer des coûts.</p>}
+            {SUGGESTIONS[mode].map((s) => <button key={s} type="button" className="agent-sugg" onClick={() => send(s)}>{s}</button>)}
             <p className="muted tiny"><ScrollText size={12} /> Tape <b>/</b> pour utiliser un skill{skills.length ? ` (${skills.length})` : ''} · <Paperclip size={12} /> joins ou glisse des images, vidéos, audios, PDF, Word ou textes.</p>
             <p className="muted tiny"><FolderOpen size={12} /> Dossiers du PC accessibles (lecture seule) : {(info?.roots || []).map((r) => r.split(/[\\/]/).pop()).join(', ') || '—'} · modifiables dans Paramètres → Agent.</p>
           </div>
         )}
         {items.map((it, i) => {
-          if (it.kind === 'user') return <div key={i} className="agent-msg user"><UserText text={it.text} known={known} />{it.atts?.length > 0 && <div className="agent-msg-atts">{it.atts.map((v, j) => <AttChip key={j} a={{ ...v, view: v, status: 'ready' }} />)}</div>}</div>;
+          if (it.kind === 'user') return <div key={i} className={cx('agent-msg user', it.during && 'during')}>{it.during && <div className="agent-msg-tag">{it.pending ? <><Clock size={10} /> pendant le travail — lu à la prochaine étape</> : it.queued ? <><Clock size={10} /> envoyé quand l’agent aura fini</> : 'pendant le travail'}</div>}<UserText text={it.text} known={known} />{it.atts?.length > 0 && <div className="agent-msg-atts">{it.atts.map((v, j) => <AttChip key={j} a={{ ...v, view: v, status: 'ready' }} />)}</div>}</div>;
           if (it.kind === 'assistant') return <div key={i} className={cx('agent-msg bot', it.live && 'live')}><Rich text={it.text} />{it.live && !it.text && <Loader2 size={14} className="spin" />}</div>;
           if (it.kind === 'error') return <div key={i} className="agent-msg err"><XCircle size={14} />{it.text}</div>;
+          if (it.kind === 'info') return <div key={i} className="agent-info"><Info size={12} />{it.text}</div>;
           return (
             <div key={i} className={cx('agent-tool', it.state === 'run' ? 'run' : it.ok ? 'ok' : 'ko')} title={JSON.stringify(it.args || {}, null, 1).slice(0, 800)}>
               {it.state === 'run' ? <Loader2 size={12} className="spin" /> : it.ok ? <CheckCircle2 size={12} /> : <XCircle size={12} />}
@@ -343,6 +481,11 @@ export default function AgentPanel() {
       </div>
       {drag && <div className="agent-drop"><Paperclip size={22} />Dépose tes fichiers : images, vidéos, audios, PDF, Word, textes</div>}
       <form className="agent-input" onSubmit={(e) => { e.preventDefault(); send(); }}>
+        <div className="agent-mode-row">
+          <button ref={modeBtn} type="button" className={cx('agent-mode', mode)} onClick={() => { setBudgetDraft(String(budget)); setModeOpen((o) => !o); }} disabled={!!run} title="Façon de travailler de l’agent (aussi dans Paramètres → Agent)">
+            {mode === 'auto' ? <><Zap size={12} />Autonome · {fmtNum(budget)} cr par demande</> : <><ListChecks size={12} />Pas à pas · tu confirmes chaque génération</>}<ChevronDown size={12} />
+          </button>
+        </div>
         {atts.length > 0 && <div className="agent-atts">{atts.map((a) => <AttChip key={a.id} a={a} onRemove={() => setAtts((l) => l.filter((x) => x.id !== a.id))} />)}</div>}
         {inText.length > 0 && <div className="agent-intext"><ScrollText size={11} />{inText.map((s) => <span key={s}><b>/{s}</b> {titleOf(s)}</span>)}</div>}
         {ac && acList.length > 0 && (
@@ -356,7 +499,7 @@ export default function AgentPanel() {
         )}
         <div className="agent-input-row">
           <button type="button" className="icon-btn small agent-clip" onClick={() => { const i = document.createElement('input'); i.type = 'file'; i.multiple = true; i.accept = ATTACH_ACCEPT; i.onchange = () => { if (i.files?.length) addFiles([...i.files]); }; i.click(); }} disabled={!!run} aria-label="Joindre des fichiers" title="Joindre des fichiers (images, vidéos, audios, PDF, Word, textes)"><Paperclip size={16} /></button>
-          <textarea ref={ta} rows={3} value={text} placeholder={run ? 'L’agent travaille…' : 'Écris ta demande — / pour un skill, Entrée pour envoyer, Maj+Entrée = ligne'} disabled={!!run} spellCheck={false}
+          <textarea ref={ta} rows={3} value={text} placeholder={run ? 'L’agent travaille — écris ici pour ajouter une consigne ou corriger quelque chose (Entrée)' : mode === 'auto' ? 'Ton idée, ton prompt ou ton projet — / pour un skill, Entrée pour envoyer, Maj+Entrée = ligne' : 'Écris ta demande — / pour un skill, Entrée pour envoyer, Maj+Entrée = ligne'} spellCheck={false}
             onChange={(e) => { setText(e.target.value); detectAc(e.target); }}
             onClick={(e) => detectAc(e.currentTarget)}
             onBlur={() => setTimeout(() => setAc(null), 150)}
@@ -371,11 +514,28 @@ export default function AgentPanel() {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
               if (e.key === 'Escape') e.currentTarget.blur();
             }} />
-          {run ? <button type="button" className="send-btn stop" onClick={stop} aria-label="Arrêter" title="Arrêter l’agent"><Square size={15} /></button>
+          {run ? <div className="agent-run-btns">
+            {text.trim() && <button type="submit" className="send-btn" aria-label="Envoyer à l’agent" title="Envoyer à l’agent pendant son travail : il en tient compte à l’étape suivante"><Send size={16} /></button>}
+            <button type="button" className="send-btn stop" onClick={stop} aria-label="Arrêter" title="Arrêter l’agent"><Square size={15} /></button>
+          </div>
             : <button type="submit" className="send-btn" disabled={(!text.trim() && !ready.length) || working} aria-label="Envoyer" title={working ? 'Préparation des pièces jointes…' : 'Envoyer'}>{working ? <Loader2 size={16} className="spin" /> : <Send size={16} />}</button>}
         </div>
         {atts.some((a) => a.status === 'error') && <div className="agent-att-warn"><AlertTriangle size={11} /> Les fichiers en erreur ne seront pas envoyés.</div>}
       </form>
+      <Popover open={modeOpen} onClose={() => { commitBudget(); setModeOpen(false); }} anchor={modeBtn} placement="top" className="menu agent-mode-menu">
+        <div className="menu-title">Façon de travailler de l’agent</div>
+        <button type="button" className={cx('menu-item agent-mode-opt', mode === 'auto' && 'on')} onClick={() => mode !== 'auto' && saveAgent({ mode: 'auto' })}>
+          <Zap size={15} /><span><b>Autonome</b><i>Réalise ta demande de bout en bout : crée les nœuds, lance les générations, attend les résultats et enchaîne, sans te redemander à chaque étape. Tu peux lui écrire pendant qu’il travaille.</i></span>
+        </button>
+        <button type="button" className={cx('menu-item agent-mode-opt', mode === 'guided' && 'on')} onClick={() => mode !== 'guided' && saveAgent({ mode: 'guided' })}>
+          <ListChecks size={15} /><span><b>Pas à pas</b><i>Prépare et te demande avant chaque génération ; s’arrête après quelques étapes.</i></span>
+        </button>
+        {mode === 'auto' && <>
+          <label className="agent-budget-field"><span>Budget par demande</span>
+            <input className="input num" type="number" min="0" max="1000" step="0.5" value={budgetDraft} onChange={(e) => setBudgetDraft(e.target.value)} onBlur={commitBudget} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitBudget(); setModeOpen(false); } }} /><span>cr</span></label>
+          <div className="mm-note">Générations + chat. Tant que le budget suffit, l’agent lance ses générations sans te demander ; au-delà, il te pose une seule question : prolonger ou s’arrêter. 0 = il te demande avant chaque image ou vidéo payante.</div>
+        </>}
+      </Popover>
       <SkillsManager open={skillsOpen} onClose={() => setSkillsOpen(false)} skills={skills} reload={loadSkills} canvas={canvas} onUse={insertSkillTag} />
     </aside>
   );

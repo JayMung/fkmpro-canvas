@@ -50,9 +50,21 @@ Les entrées d’un nœud sont numérotées par type : `@Image1`, `@Image2`, `@T
 
 Bouton **Agent** (en haut) ou touche `A` sur un canevas. L’agent utilise tes modèles de chat GoodAPI (GPT‑5.6 / 6.x, Claude, Muse…) ; **Démo agent** est gratuit et montre le fonctionnement sans IA. Le sélecteur indique le prix relatif de chaque modèle par token.
 
-![Agent avec pièces jointes](screenshots/06-agent-pieces-jointes.png)
+![Agent autonome avec pièces jointes](screenshots/06-agent-pieces-jointes.png)
 
-Il sait : lire et modifier le canevas, écrire les prompts avec les mentions et les rôles, vérifier les coûts gratuitement, suivre les générations, utiliser les outils vidéo et les fiches de continuité, lister / lire / importer des fichiers **dans les dossiers que tu autorises** (Paramètres → Agent). Chaque génération qu’il lance passe par **ta confirmation** avec le coût ; il ne supprime pas un nœud qu’il n’a pas créé sans te demander.
+Il sait : lire et modifier le canevas, écrire les prompts avec les mentions et les rôles, vérifier les coûts gratuitement, lancer et suivre les générations, utiliser les outils vidéo et les fiches de continuité, lister / lire / importer des fichiers **dans les dossiers que tu autorises** (Paramètres → Agent). Il ne supprime pas un nœud qu’il n’a pas créé sans te demander.
+
+### Autonome ou pas à pas
+
+![Modes de l’agent](screenshots/10-agent-modes.png)
+
+Choisis le mode avec la puce au-dessus du champ de saisie, ou dans Paramètres → Agent.
+
+- **Autonome** (par défaut) : donne une idée, un prompt ou un projet, l’agent le réalise de bout en bout. Il annonce son plan, crée les nœuds, lance les générations, attend les résultats (jusqu’à 30 minutes par attente), les regarde et enchaîne (image → vidéo, scène suivante…), puis résume ce qui est fait et ce que ça a coûté. Il ne te pose une question que s’il lui manque une information indispensable.
+- **Budget par demande** (5 crédits par défaut, générations + chat) : dans cette limite, aucune confirmation. Une fois le budget atteint, une seule question : le prolonger, ou s’arrêter et résumer. Un prix inconnu demande toujours ton accord ; 0 = il te demande avant chaque image ou vidéo payante.
+- **Pendant qu’il travaille**, écris-lui pour ajouter une consigne ou corriger quelque chose : il en tient compte à l’étape suivante, même pendant une attente. Le bouton ■ l’arrête ; un message qu’il n’a pas encore lu revient dans ta zone de saisie.
+- **Garde-fous** : il ne lance jamais une génération dont une référence reliée n’est pas prête ; s’il a besoin de son canevas alors que tu en as ouvert un autre, il y revient (en te demandant d’abord si ta page a des modifications non enregistrées) ; fermer l’onglet l’arrête. Garde la fenêtre de l’application ouverte pendant qu’il travaille.
+- **Pas à pas** : il prépare, puis te demande avant chaque génération ; il s’arrête après quelques étapes.
 
 **Pièces jointes** : trombone, glisser-déposer sur le panneau, ou `Ctrl V` d’une image.
 
@@ -82,7 +94,7 @@ Un **skill** est une procédure que tu écris une fois : un titre, un tag, une p
 
 ## 8. Coûts
 
-Le coût estimé s’affiche avant chaque génération (crédits du fournisseur). Au-delà du seuil réglé dans Paramètres — et toujours pour un prix inconnu ou une génération demandée par l’agent — une confirmation est demandée ; le serveur refuse aussi de dépenser plus que le montant affiché. Une coupure réseau pendant l’envoi n’entraîne jamais de second envoi automatique : l’application vérifie le débit et te dit quoi faire. Les vidéos prennent souvent 10 à 40 minutes : tu peux fermer le canevas, le résultat arrive tout seul.
+Le coût estimé s’affiche avant chaque génération (crédits du fournisseur). Au-delà du seuil réglé dans Paramètres — et toujours pour un prix inconnu — une confirmation est demandée ; le serveur refuse aussi de dépenser plus que le montant affiché. L’agent suit son mode : en pas à pas, chacune de ses générations est confirmée ; en autonome, il lance les siennes sans confirmation tant que le budget de la demande les couvre. Une coupure réseau pendant l’envoi n’entraîne jamais de second envoi automatique : l’application vérifie le débit et te dit quoi faire. Les vidéos prennent souvent 10 à 40 minutes : tu peux fermer le canevas, le résultat arrive tout seul.
 
 ## 9. Raccourcis clavier
 

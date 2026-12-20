@@ -168,7 +168,7 @@ route('DELETE', '/api/continuity/:id', ({ params }) => { store.deleteSheet(param
 route('POST', '/api/media/derive', async ({ body }) => deriveAsset(body || {}));
 // In-app agent (chat with tools). The run is streamed (Server-Sent Events); canvas tools are executed by the
 // open editor, which posts their results back; every generation it launches is confirmed by the user.
-route('GET', '/api/agent/info', async () => { const cat = await getCatalog(); const s = publicSettings(); return { models: agent.agentModels(cat), defaultModel: s.agent.modelId, roots: s.agent.roots, confirmGenerations: s.agent.confirmGenerations }; });
+route('GET', '/api/agent/info', async () => { const cat = await getCatalog(); const s = publicSettings(); return { models: agent.agentModels(cat), defaultModel: s.agent.modelId, roots: s.agent.roots, confirmGenerations: s.agent.confirmGenerations, mode: s.agent.mode, budget: s.agent.budget, autoMaxSteps: s.agent.autoMaxSteps }; });
 route('GET', '/api/agent/conversations', () => agent.listConversations());
 route('GET', '/api/agent/conversations/:id', ({ params }) => { const c = agent.getConversation(params.id); return { ...c, skills: c.skills || [], messages: c.messages.map((m) => (m.attachments ? { ...m, attachments: m.attachments.map(({ text, ...t }) => t) } : m)) }; });
 route('PATCH', '/api/agent/conversations/:id', ({ params, body }) => agent.patchConversation(params.id, body || {}));
@@ -176,6 +176,7 @@ route('DELETE', '/api/agent/conversations/:id', ({ params }) => { agent.deleteCo
 route('POST', '/api/agent/runs', async ({ req, res, body }) => { await agent.runAgent(req, res, body || {}); });
 route('POST', '/api/agent/runs/:id/tool-result', ({ params, body }) => agent.submitToolResult(params.id, String(body?.callId || ''), body?.result));
 route('POST', '/api/agent/runs/:id/stop', ({ params }) => agent.stopRun(params.id));
+route('POST', '/api/agent/runs/:id/message', ({ params, body }) => agent.postRunMessage(params.id, body?.text));
 // Agent skills: Markdown instruction packs in data/skills, tagged "/nom" in the chat.
 route('GET', '/api/skills', () => ({ skills: skills.listSkills() }));
 route('GET', '/api/skills/:slug', ({ params }) => skills.getSkill(params.slug));

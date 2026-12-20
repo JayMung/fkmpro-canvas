@@ -26,9 +26,11 @@ function defaults() {
     // to providers that demand HTTPS links (GoodAPI video). Off until the user configures it: never a public host.
     storage: { enabled: false, endpoint: '', region: 'auto', bucket: '', pathStyle: true, prefix: 'fkm-refs/', expiresMinutes: 360, deleteAfter: true, accessKeyId: { file: '', key: '' }, secretAccessKey: { file: '', key: '' } },
     // In-app agent: chat model (GoodAPI text token), folders of the PC it may read / import from (empty = Documents,
-    // Pictures, Videos, Downloads, Desktop), confirmation of every generation it launches.
+    // Pictures, Videos, Downloads, Desktop). mode 'auto' = carries a request through from start to finish, launching
+    // its generations without asking while the request's budget (credits: generations + chat) covers them, at most
+    // autoMaxSteps steps; mode 'guided' = asks before every generation (confirmGenerations), stops after maxSteps.
     // userName / about: how the agent addresses the user (optional). place: local context used by some presets.
-    agent: { modelId: 'goodapi:gpt-5.6-terra', roots: [], confirmGenerations: true, maxSteps: 16, userName: '', about: '' },
+    agent: { modelId: 'goodapi:gpt-5.6-terra', roots: [], mode: 'auto', budget: 5, autoMaxSteps: 150, confirmGenerations: true, maxSteps: 16, userName: '', about: '' },
     place: '',
     confirmAbove: 1, // ask before a generation estimated at >= this many credits
     concurrency: { image: 3, video: 2, text: 3 },
@@ -95,6 +97,10 @@ export function storageConfig() {
 }
 export function maskKey(k) { return k ? `${k.slice(0, k.startsWith('sk-guagu-') ? 9 : 3)}…${k.slice(-4)}` : ''; }
 
+// Agent working mode and budget per request (credits), read leniently from older settings files.
+export const agentMode = (a = {}) => (a.mode === 'guided' ? 'guided' : 'auto');
+export function agentBudget(a = {}) { const b = Number(a.budget ?? 5); return Number.isFinite(b) && b >= 0 ? Math.min(1000, b) : 5; }
+
 // What the browser is allowed to see.
 export function publicSettings() {
   const s = getSettings();
@@ -113,7 +119,7 @@ export function publicSettings() {
       const a = s.agent || {};
       const home = os.homedir();
       const roots = Array.isArray(a.roots) && a.roots.length ? a.roots : ['Documents', 'Pictures', 'Videos', 'Downloads', 'Desktop'].map((d) => path.join(home, d)).filter((p) => fs.existsSync(p));
-      return { modelId: a.modelId || 'goodapi:gpt-5.6-terra', roots, customRoots: Array.isArray(a.roots) && a.roots.length > 0, confirmGenerations: a.confirmGenerations !== false, maxSteps: Number(a.maxSteps) || 16, userName: a.userName || '', about: a.about || '' };
+      return { modelId: a.modelId || 'goodapi:gpt-5.6-terra', roots, customRoots: Array.isArray(a.roots) && a.roots.length > 0, mode: agentMode(a), budget: agentBudget(a), autoMaxSteps: Number(a.autoMaxSteps) || 150, confirmGenerations: a.confirmGenerations !== false, maxSteps: Number(a.maxSteps) || 16, userName: a.userName || '', about: a.about || '' };
     })(),
     storage: (() => {
       const st = s.storage || {};
@@ -154,6 +160,9 @@ export function patchSettings(p) {
   if (ag && typeof ag === 'object') {
     s.agent = { ...defaults().agent, ...(s.agent || {}) };
     if (typeof ag.modelId === 'string' && ag.modelId.trim()) s.agent.modelId = ag.modelId.trim().slice(0, 120);
+    if (ag.mode !== undefined) s.agent.mode = ag.mode === 'guided' ? 'guided' : 'auto';
+    if (ag.budget !== undefined && ag.budget !== null && ag.budget !== '' && Number.isFinite(Number(ag.budget))) s.agent.budget = Math.max(0, Math.min(1000, Math.round(Number(ag.budget) * 100) / 100));
+    if (ag.autoMaxSteps !== undefined && Number.isFinite(Number(ag.autoMaxSteps))) s.agent.autoMaxSteps = Math.max(20, Math.min(400, Math.round(Number(ag.autoMaxSteps))));
     if (ag.confirmGenerations !== undefined) s.agent.confirmGenerations = !!ag.confirmGenerations;
     if (ag.maxSteps !== undefined && Number.isFinite(Number(ag.maxSteps))) s.agent.maxSteps = Math.max(4, Math.min(40, Math.round(Number(ag.maxSteps))));
     if (ag.userName !== undefined) s.agent.userName = String(ag.userName || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 60);

@@ -42,7 +42,9 @@ Sans stockage configuré, ces modèles restent bloqués (message clair) ; utilis
 
 ## Agent
 
-Paramètres → Agent : modèle par défaut, nombre maximal d’étapes par demande, confirmation de chaque génération lancée par l’agent, **dossiers du PC autorisés** (un par ligne ; vide = Documents, Images, Vidéos, Téléchargements, Bureau ; les dossiers système, les fichiers cachés et les fichiers de clés sont toujours refusés), ton prénom et ton contexte (facultatifs : l’agent s’adresse à toi et adapte ses propositions). Le **lieu des projets** (section Général) adapte les préréglages « personnes » et « arbres ».
+Paramètres → Agent : modèle par défaut ; **mode** — *autonome* (par défaut : l’agent réalise la demande de bout en bout, dans la limite d’un **budget par demande** en crédits, générations + chat ; 0 = il demande avant chaque image ou vidéo payante) ou *pas à pas* (confirmation de chaque génération lancée par l’agent) ; nombre maximal d’étapes par demande (autonome : 150 par défaut, de 20 à 400 ; pas à pas : 16, de 4 à 40) ; **dossiers du PC autorisés** (un par ligne ; vide = Documents, Images, Vidéos, Téléchargements, Bureau ; les dossiers système, les fichiers cachés et les fichiers de clés sont toujours refusés), ton prénom et ton contexte (facultatifs : l’agent s’adresse à toi et adapte ses propositions). Le **lieu des projets** (section Général) adapte les préréglages « personnes » et « arbres ».
+
+Dans `data/settings.json`, ces réglages sont sous `agent` : `mode` (`"auto"` ou `"guided"`), `budget`, `autoMaxSteps`, `maxSteps`, `confirmGenerations`, `roots`, `modelId`. Le mode et le budget se changent aussi d’un clic dans le panneau de l’agent.
 
 Les **skills** se gèrent dans le panneau Agent (bouton ≡) et sont des fichiers `data/skills/<nom>.md` que tu peux aussi éditer dans un éditeur de texte.
 

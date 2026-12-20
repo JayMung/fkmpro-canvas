@@ -1,5 +1,6 @@
 // The infinite canvas editor (React Flow): nodes, links, generation, undo/redo, clipboard, groups, autosave.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { ReactFlow, Background, BackgroundVariant, MiniMap, useNodesState, useEdgesState, useReactFlow, useViewport, addEdge, SelectionMode } from '@xyflow/react';
 import { Plus, Keyboard, Layers, Scan, History, Eraser, PanelLeftClose, PanelLeftOpen, Minus, Type, Image as ImageIcon, Video, Music, Upload, Home, Undo2, Redo2, Map as MapIcon, Copy, Trash2, Star, Download, Maximize2, Sparkles, Clipboard, MousePointerSquareDashed, Ungroup, Group, Check, CloudOff, Loader2, LayoutGrid, RefreshCw, Columns2, WandSparkles, BookUser, Calculator, Table2, Clapperboard, Scissors, Film, Move3d, Camera, Bot } from 'lucide-react';
 import { API } from '../api.js';
@@ -427,8 +428,11 @@ export default function Editor({ doc, query }) {
   // Nodes whose request (generation or storyboard) is on its way to the server in this session.
   const sendingRef = useRef(new Set());
   const videoCostRef = useRef(null);
-  // Returns { jobId, status } | { cancelled: true } | { error } (the agent reads it). opts.forceConfirm: always ask
-  // the user, whatever the price (generations requested by the agent).
+  // Returns { jobId, status, cost } | { cancelled: true } | { error } (the agent reads it).
+  // opts.agent: requested by the agent — a reference problem is answered to it (it fixes it) instead of a dialog.
+  // opts.forceConfirm: always ask the user, whatever the price (agent in « pas à pas » mode).
+  // opts.budgetLeft: agent in autonomous mode — launched without asking while the price fits in the budget left.
+  // opts.signal: the agent's run stopped meanwhile — nothing is launched.
   const generate = useCallback(async (nodeId, opts = {}) => {
     const fail = (msg, type = 'info', extra) => { toast(msg, type, type === 'error' ? 9000 : 4200); extra?.(); return { error: msg }; };
     const node = nodesRef.current.find((n) => n.id === nodeId);
@@ -467,18 +471,22 @@ export default function Editor({ doc, query }) {
       if (!prompt.trim()) return fail('Écris un prompt ou relie un nœud texte.', 'info', () => focusComposer(0));
       const imgs = inputs.filter((i) => i.kind === 'image' && i.assetId).length;
       const missing = [...new Set([...String(node.data.prompt || '').matchAll(/@Image(\d+)/gi)].map((m) => Number(m[1])).filter((n) => n > imgs))];
+      if (missing.length && opts.agent) return { error: `Le prompt cite ${missing.map((n) => `@Image${n}`).join(', ')}, mais ${imgs ? `seulement ${imgs} image${imgs > 1 ? 's sont reliées' : ' est reliée'}` : 'aucune image n’est reliée'} : relie l’image (connect) ou corrige le prompt, puis relance generate.` };
       if (missing.length && !(await confirmDialog({ title: 'Image citée mais non reliée', message: `Le prompt cite ${missing.map((n) => `@Image${n}`).join(', ')}, mais ${imgs ? `seulement ${imgs} image${imgs > 1 ? 's sont reliées' : ' est reliée'}` : 'aucune image n’est reliée'} : le modèle ne la recevra pas. Relie l’image, ou lance quand même.`, confirmLabel: 'Lancer quand même', ...(opts.forceConfirm ? { initialFocus: 'cancel' } : {}) }))) return { cancelled: true };
     }
     const empties = inputs.filter((i) => i.kind !== 'text' && !i.assetId);
+    // never generate while ignoring a connected reference on the agent's behalf: it is told, and fixes it
+    if (empties.length && opts.agent) return { error: `Référence vide : ${empties.map((i) => `@${i.tag} (« ${i.node?.data?.title || i.node?.id} »)`).join(', ')} n’a pas encore de fichier. Génère-la et attends-la (wait_jobs), ou retire le lien, puis relance generate.` };
     if (empties.length) toast(`${empties.map((i) => `@${i.tag}`).join(', ')} vide : ignoré.`, 'info');
     const vc = kind === 'video' ? videoCostRef.current : null;
-    const cost = vc && model.provider !== 'demo' ? { amount: vc.amount, label: `${vc.amount} cr${vc.refSec ? ` (dont ${vc.refSec} s de vidéo de référence)` : ''}` } : estimate(model, params);
+    const cost = vc && model.provider !== 'demo' ? { amount: vc.amount, label: `${vc.amount} cr${vc.refSec ? ` (dont ${vc.refSec} s de vidéo de référence)` : ''}`, ...(vc.unknownRefSurcharge && vc.refSec ? { extraUnknown: true } : {}) } : estimate(model, params);
     const before = { status: node.data.status, statusText: node.data.statusText || '', error: node.data.error || null, jobId: node.data.jobId };
     let started = false;
     sendingRef.current.add(nodeId);
     try {
       const job = await launchJob({ kind, modelId: model.id, prompt, params, refs, canvasId: doc.id, nodeId: node.id, clientRequestId: uid('rq') }, {
         model, cost, detail: `${kind === 'video' ? `, ${params.seconds} s` : ''}${opts.reason ? ` — ${opts.reason}` : ''}`, forceConfirm: !!opts.forceConfirm,
+        budgetLeft: Number.isFinite(opts.budgetLeft) ? opts.budgetLeft : null, signal: opts.signal || null,
         onStart: () => {
           started = true;
           prefs.set(`canvas.model.${kind}`, model.id);
@@ -489,7 +497,7 @@ export default function Editor({ doc, query }) {
       });
       if (!job) { if (started) patchData(node.id, before); return { cancelled: true }; } // cancelled in a confirmation
       patchData(node.id, { jobId: job.id, status: job.status, statusText: job.statusText });
-      return { jobId: job.id, status: job.status, model: model.label };
+      return { jobId: job.id, status: job.status, model: model.label, cost: cost?.amount ?? null };
     } catch (e) {
       if (e.status === 0 && started) {
         patchData(node.id, { status: 'queued', statusText: 'Serveur injoignable — vérification…', error: null });
@@ -506,92 +514,106 @@ export default function Editor({ doc, query }) {
   // Guards: one request at a time; a result is applied only while the node still points to that job, and
   // each finished job is applied to a node once.
   const pollBusy = useRef(false);
+  const pollWait = useRef(Promise.resolve()); // the poll in progress (awaited by syncJobsNow)
   const appliedJobs = useRef(new Set());
   const pollTick = useRef(0);
-  useEffect(() => {
-    const t = setInterval(async () => {
-      if (pollBusy.current) return;
-      const tick = ++pollTick.current;
-      const all = nodesRef.current;
-      const active = all.filter((n) => n.data?.jobId && busyStatus(n.data.status));
-      // A failed node can be followed again after « Vérifier » (here or in the history): looked at every ~30 s.
-      const failed = tick % 12 === 1 ? all.filter((n) => n.data?.jobId && n.data.status === 'error') : [];
-      // Busy without a job id: the request never reached the server, or the canvas was left before its answer.
-      const orphans = all.filter((n) => !n.data?.jobId && busyStatus(n.data?.status) && !sendingRef.current.has(n.id));
-      if (!active.length && !failed.length && !orphans.length) return;
-      pollBusy.current = true;
-      let jobs = []; let recent = [];
-      try {
-        const ids = [...new Set([...active, ...failed].map((n) => n.data.jobId))];
-        if (ids.length) jobs = await API.jobs({ ids: ids.join(',') });
-        if (orphans.length) recent = await API.jobs({ canvasId: doc.id, limit: 200 });
-      } catch { return; } finally { pollBusy.current = false; }
-      const byId = new Map(jobs.map((j) => [j.id, j]));
-      const now = Date.now();
-      const patches = new Map(); const created = []; const newEdges = []; let rects = []; let finished = 0; let adopted = 0;
-      const guard = (jobId, fn) => (cur) => (cur.jobId === jobId ? fn(cur) : null); // the node moved on: ignore
-      const onCanvas = new Set(all.flatMap((n) => (n.data?.outputs || []).map((o) => o.id))); // never place a result twice
-      for (const n of orphans) {
-        const sentAt = n.data.sentAt || 0;
-        // Only a job sent at that moment (or, for old canvases without sentAt, one still running) belongs to this node.
-        const j = recent.filter((x) => x.nodeId === n.id && (sentAt ? x.createdAt >= sentAt - 5000 : busyStatus(x.status))).sort((a, b) => b.createdAt - a.createdAt)[0];
-        if (j) { adopted++; patches.set(n.id, (cur) => (!cur.jobId && busyStatus(cur.status) ? { jobId: j.id } : null)); }
-        else if (now - sentAt > ORPHAN_GRACE) {
-          adopted++;
-          patches.set(n.id, (cur) => (!cur.jobId && busyStatus(cur.status) ? { status: 'error', statusText: '', progress: 0, error: 'Interrompu avant d’arriver au serveur (page quittée ou serveur fermé) : relance si besoin.' } : null));
-        }
+  // force: also the failed nodes, now (the agent syncs before chaining on a result it has just waited for).
+  const pollRef = useRef(null);
+  pollRef.current = async (force = false) => {
+    if (pollBusy.current) return;
+    pollBusy.current = true;
+    let release; pollWait.current = new Promise((r) => { release = r; });
+    try { await pollJobs(force); } finally { pollBusy.current = false; release(); }
+  };
+  async function pollJobs(force) {
+    const tick = ++pollTick.current;
+    const all = nodesRef.current;
+    const active = all.filter((n) => n.data?.jobId && busyStatus(n.data.status));
+    // A failed node can be followed again after « Vérifier » (here or in the history): looked at every ~30 s.
+    const failed = force || tick % 12 === 1 ? all.filter((n) => n.data?.jobId && n.data.status === 'error') : [];
+    // Busy without a job id: the request never reached the server, or the canvas was left before its answer.
+    const orphans = all.filter((n) => !n.data?.jobId && busyStatus(n.data?.status) && !sendingRef.current.has(n.id));
+    if (!active.length && !failed.length && !orphans.length) return;
+    let jobs = []; let recent = [];
+    try {
+      const ids = [...new Set([...active, ...failed].map((n) => n.data.jobId))];
+      if (ids.length) jobs = await API.jobs({ ids: ids.join(',') });
+      if (orphans.length) recent = await API.jobs({ canvasId: doc.id, limit: 200 });
+    } catch { return; }
+    const byId = new Map(jobs.map((j) => [j.id, j]));
+    const now = Date.now();
+    const patches = new Map(); const created = []; const newEdges = []; let rects = []; let finished = 0; let adopted = 0;
+    const guard = (jobId, fn) => (cur) => (cur.jobId === jobId ? fn(cur) : null); // the node moved on: ignore
+    const onCanvas = new Set(all.flatMap((n) => (n.data?.outputs || []).map((o) => o.id))); // never place a result twice
+    for (const n of orphans) {
+      const sentAt = n.data.sentAt || 0;
+      // Only a job sent at that moment (or, for old canvases without sentAt, one still running) belongs to this node.
+      const j = recent.filter((x) => x.nodeId === n.id && (sentAt ? x.createdAt >= sentAt - 5000 : busyStatus(x.status))).sort((a, b) => b.createdAt - a.createdAt)[0];
+      if (j) { adopted++; patches.set(n.id, (cur) => (!cur.jobId && busyStatus(cur.status) ? { jobId: j.id } : null)); }
+      else if (now - sentAt > ORPHAN_GRACE) {
+        adopted++;
+        patches.set(n.id, (cur) => (!cur.jobId && busyStatus(cur.status) ? { status: 'error', statusText: '', progress: 0, error: 'Interrompu avant d’arriver au serveur (page quittée ou serveur fermé) : relance si besoin.' } : null));
       }
-      for (const n of all) {
-        const d = n.data; const j = d?.jobId && byId.get(d.jobId);
-        if (!j) continue;
-        if (d.status === 'error') {
-          if (busyStatus(j.status)) { // resumed: follow it again
-            appliedJobs.current.delete(`${j.id}:${n.id}`);
-            patches.set(n.id, guard(j.id, () => ({ status: j.status, progress: j.progress, statusText: j.statusText, error: null })));
-            continue;
-          }
-          if (j.status !== 'done') continue; // still failed
-        } else if (!busyStatus(d.status)) continue;
-        if (j.status === 'done' || j.status === 'error') {
-          const key = `${j.id}:${n.id}`;
-          if (appliedJobs.current.has(key)) continue;
-          appliedJobs.current.add(key);
-          finished++;
+    }
+    for (const n of all) {
+      const d = n.data; const j = d?.jobId && byId.get(d.jobId);
+      if (!j) continue;
+      if (d.status === 'error') {
+        if (busyStatus(j.status)) { // resumed: follow it again
+          appliedJobs.current.delete(`${j.id}:${n.id}`);
+          patches.set(n.id, guard(j.id, () => ({ status: j.status, progress: j.progress, statusText: j.statusText, error: null })));
+          continue;
         }
-        if (j.status === 'error') {
-          toast(`${d.title} : ${j.error}`, 'error', 8000);
-          patches.set(n.id, guard(j.id, () => ({ status: 'error', statusText: '', error: j.error })));
-        } else if (j.status === 'done' && n.type === 'text') {
-          patches.set(n.id, guard(j.id, (cur) => ({ status: 'done', progress: 100, statusText: '', error: null, text: j.text || '', textAt: now, versions: cur.text?.trim() && cur.text !== j.text ? [...(cur.versions || []), cur.text].slice(-20) : cur.versions || [] })));
-        } else if (j.status === 'done') {
-          if (j.partial) toast(`${d.title} : ${j.partial}`, 'error', 10000);
-          const outs = (j.outputs || []).filter((o) => !o.missing).map((o) => ({ ...outputFromAsset(o), addedAt: now }));
-          patches.set(n.id, guard(j.id, (cur) => {
-            const have = new Set((cur.outputs || []).map((o) => o.id));
-            const add = outs.slice(0, 1).filter((o) => !have.has(o.id));
-            return { status: 'done', progress: 100, statusText: '', error: null, outputs: [...(cur.outputs || []), ...add], current: add.length ? (cur.outputs || []).length : cur.current };
-          }));
-          const extra = outs.slice(1).filter((o) => !onCanvas.has(o.id));
-          if (extra.length) {
-            const s = siblingNodes(n, extra, d.title || KIND_LABEL[n.type], rects, now);
-            created.push(...s.nodes); newEdges.push(...s.edges); rects = s.rects;
-          }
-        } else if (j.status !== d.status || j.progress !== d.progress || j.statusText !== d.statusText) {
-          patches.set(n.id, guard(j.id, () => ({ status: j.status, progress: j.progress, statusText: j.statusText })));
-        }
+        if (j.status !== 'done') continue; // still failed
+      } else if (!busyStatus(d.status)) continue;
+      if (j.status === 'done' || j.status === 'error') {
+        const key = `${j.id}:${n.id}`;
+        if (appliedJobs.current.has(key)) continue;
+        appliedJobs.current.add(key);
+        finished++;
       }
-      if (!patches.size && !created.length) return;
+      if (j.status === 'error') {
+        toast(`${d.title} : ${j.error}`, 'error', 8000);
+        patches.set(n.id, guard(j.id, () => ({ status: 'error', statusText: '', error: j.error })));
+      } else if (j.status === 'done' && n.type === 'text') {
+        patches.set(n.id, guard(j.id, (cur) => ({ status: 'done', progress: 100, statusText: '', error: null, text: j.text || '', textAt: now, versions: cur.text?.trim() && cur.text !== j.text ? [...(cur.versions || []), cur.text].slice(-20) : cur.versions || [] })));
+      } else if (j.status === 'done') {
+        if (j.partial) toast(`${d.title} : ${j.partial}`, 'error', 10000);
+        const outs = (j.outputs || []).filter((o) => !o.missing).map((o) => ({ ...outputFromAsset(o), addedAt: now }));
+        patches.set(n.id, guard(j.id, (cur) => {
+          const have = new Set((cur.outputs || []).map((o) => o.id));
+          const add = outs.slice(0, 1).filter((o) => !have.has(o.id));
+          return { status: 'done', progress: 100, statusText: '', error: null, outputs: [...(cur.outputs || []), ...add], current: add.length ? (cur.outputs || []).length : cur.current };
+        }));
+        const extra = outs.slice(1).filter((o) => !onCanvas.has(o.id));
+        if (extra.length) {
+          const s = siblingNodes(n, extra, d.title || KIND_LABEL[n.type], rects, now);
+          created.push(...s.nodes); newEdges.push(...s.edges); rects = s.rects;
+        }
+      } else if (j.status !== d.status || j.progress !== d.progress || j.statusText !== d.statusText) {
+        patches.set(n.id, guard(j.id, () => ({ status: j.status, progress: j.progress, statusText: j.statusText })));
+      }
+    }
+    if (!patches.size && !created.length) return;
+    // committed at once (flushSync): the agent may chain on a result right after this poll
+    flushSync(() => {
       setNodes((ns) => [...ns.map((n) => {
         const p = patches.get(n.id);
         const next = p && p(n.data);
         return next ? { ...n, data: { ...n.data, ...next } } : n;
       }), ...created]);
       if (newEdges.length) setEdges((es) => [...es, ...newEdges]);
-      if (finished || adopted) markDirty();
-      if (created.length) toast(`${created.length + 1} images : chacune a son propre nœud.`, 'success', 3500);
-    }, 2500);
-    return () => clearInterval(t);
-  }, [markDirty, setNodes, setEdges, doc.id]);
+    });
+    if (finished || adopted) markDirty();
+    if (created.length) toast(`${created.length + 1} images : chacune a son propre nœud.`, 'success', 3500);
+  }
+  useEffect(() => { const t = setInterval(() => pollRef.current?.(), 2500); return () => clearInterval(t); }, []);
+  // Applies at once the results of finished generations (the agent chains right after its own wait_jobs,
+  // while this editor may still be waiting for its next poll, much slower in a background tab).
+  const syncJobsNow = useCallback(async () => {
+    if (pollBusy.current) await pollWait.current; // a poll in flight may have fetched too early: let it end, then look again
+    await pollRef.current?.(true);
+  }, []);
 
   async function enhance(nodeId) {
     const node = nodesRef.current.find((n) => n.id === nodeId);
@@ -1048,13 +1070,14 @@ export default function Editor({ doc, query }) {
   // ------------------------------------------------------------ agent tools (this canvas)
   // The agent never writes the canvas file itself: it asks this editor, which stays the only writer.
   // (nameRef: defined with the autosave, always the current canvas name)
-  const agentFns = useRef({}); agentFns.current = { generate, continueScene, setAlias, setEdgeRole, focusNode, select, removeEdge, addNode, addAssetsAsNodes, patchData, isValidConnection, record, markDirty };
+  const agentFns = useRef({}); agentFns.current = { generate, continueScene, setAlias, setEdgeRole, focusNode, select, removeEdge, addNode, addAssetsAsNodes, patchData, isValidConnection, record, markDirty, syncJobsNow };
   useEffect(() => registerCanvas({
     canvasId: doc.id,
     name: () => nameRef.current,
     selection: () => nodesRef.current.filter((n) => n.selected).map((n) => ({ id: n.id, title: n.data?.title, type: n.type })),
     handlers: {
-      read_canvas: () => {
+      read_canvas: async () => {
+        if (nodesRef.current.some((n) => n.data?.jobId && (busyStatus(n.data.status) || n.data.status === 'error'))) await agentFns.current.syncJobsNow();
         const summ = (n) => { const o = currentOutput(n); const d = n.data || {}; return { id: n.id, type: n.type, title: d.title, ...(d.alias ? { alias: d.alias } : {}), ...(d.prompt ? { prompt: d.prompt.slice(0, 500) } : {}), ...(n.type === 'text' && d.text ? { text: d.text.slice(0, 800) } : {}), ...(d.modelId ? { modelId: d.modelId } : {}), ...(d.params ? { params: d.params } : {}), status: d.source === 'upload' || d.source === 'derived' ? 'fichier' : d.status, ...(o && !o.missing ? { file: { assetId: o.id, kind: o.kind, ...(o.width ? { size: `${o.width}x${o.height}` } : {}), ...(o.duration ? { duration: o.duration } : {}) } } : {}), ...((d.outputs?.length || 0) > 1 ? { versions: d.outputs.length } : {}), ...(d.cast?.length ? { cast: d.cast } : {}), ...(d.audio ? { audio: true } : {}), ...(d.error ? { error: d.error.slice(0, 200) } : {}), ...(d.jobId ? { jobId: d.jobId } : {}), position: { x: Math.round(n.position.x), y: Math.round(n.position.y) } }; };
         const ns = nodesRef.current.filter((n) => n.type !== 'group'); const es = edgesRef.current;
         return { canvas: { id: doc.id, name: nameRef.current }, nodes: ns.slice(0, 300).map(summ), edges: es.slice(0, 600).map((e) => ({ id: e.id, source: e.source, target: e.target, ...(e.data?.role ? { role: e.data.role } : {}) })), selected: ns.filter((n) => n.selected).map((n) => n.id), summary: `${ns.length} nœuds, ${es.length} liens` };
@@ -1134,13 +1157,26 @@ export default function Editor({ doc, query }) {
         await rf.deleteElements({ nodes: ids.map((id) => ({ id })) });
         return { deleted: ids.length, summary: `${ids.length} nœud${ids.length > 1 ? 's' : ''} supprimé${ids.length > 1 ? 's' : ''}` };
       },
-      generate: async (a) => {
+      // ctx (from the agent panel): { mode: 'auto' | 'guided', budgetLeft, signal } of the agent's run.
+      generate: async (a, ctx = {}) => {
         if (!nodesRef.current.some((n) => n.id === a.nodeId)) return { error: 'Nœud introuvable.' };
+        const targetBusy = () => busyStatus(nodesRef.current.find((n) => n.id === a.nodeId)?.data?.status);
+        // A reference still being generated (or finished but not applied here yet) must never be skipped or replaced
+        // by its previous version: sync with the server first, then refuse while it is not ready.
+        const notReady = () => edgesRef.current.filter((e) => e.target === a.nodeId).map((e) => nodesRef.current.find((n) => n.id === e.source))
+          .filter((n) => n && ((['image', 'video', 'audio'].includes(n.type) && (busyStatus(n.data?.status) || (!currentOutput(n) && n.data?.jobId))) || (n.type === 'text' && busyStatus(n.data?.status))));
+        if (notReady().length || targetBusy()) await agentFns.current.syncJobsNow(); // results applied at once (flushSync)
+        if (ctx.signal?.aborted) return { cancelled: true, summary: 'Agent arrêté : rien n’a été lancé' };
+        const waiting = notReady();
+        if (waiting.length) return { error: `Référence pas encore prête : ${waiting.map((n) => `« ${n.data?.title || n.id} »${n.data?.status === 'error' ? ' (en échec : à régénérer)' : ' (génération en cours)'}`).join(', ')}. Attends-la avec wait_jobs, puis relance generate.` };
+        const auto = ctx.mode === 'auto';
         const st = getState().settings;
-        const r = await agentFns.current.generate(a.nodeId, { forceConfirm: st?.agent?.confirmGenerations !== false, reason: 'demandée par l’agent' });
-        return { ...r, summary: r?.cancelled ? 'Génération refusée par l’utilisateur' : r?.error ? r.error : `Génération lancée (${r?.model || ''})` };
+        const r = await agentFns.current.generate(a.nodeId, auto
+          ? { agent: true, budgetLeft: Number.isFinite(ctx.budgetLeft) ? ctx.budgetLeft : 0, reason: 'lancée par l’agent', signal: ctx.signal }
+          : { agent: true, forceConfirm: st?.agent?.confirmGenerations !== false, reason: 'demandée par l’agent', signal: ctx.signal });
+        return { ...r, summary: r?.cancelled ? (auto ? 'Génération non lancée (refusée dans l’application)' : 'Génération refusée par l’utilisateur') : r?.error ? r.error : `Génération lancée (${r?.model || ''})` };
       },
-      continue_scene: async (a) => { const r = await agentFns.current.continueScene(a.nodeId); return { ...r, summary: r?.error || 'Scène suivante préparée (dernière image + nouveau nœud vidéo)' }; },
+      continue_scene: async (a) => { const src = nodesRef.current.find((n) => n.id === a.nodeId); if (src && (busyStatus(src.data?.status) || (!currentOutput(src) && src.data?.jobId))) await agentFns.current.syncJobsNow(); const r = await agentFns.current.continueScene(a.nodeId); return { ...r, summary: r?.error || 'Scène suivante préparée (dernière image + nouveau nœud vidéo)' }; },
       focus_node: (a) => { if (!nodesRef.current.some((n) => n.id === a.nodeId)) return { error: 'Nœud introuvable.' }; if (!isEditable(document.activeElement)) agentFns.current.select(a.nodeId); agentFns.current.focusNode(a.nodeId); return { ok: true, summary: 'Nœud centré' }; },
     },
   }), [doc.id]); // eslint-disable-line react-hooks/exhaustive-deps
