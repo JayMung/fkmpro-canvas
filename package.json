@@ -22,7 +22,7 @@
     "dev": "vite",
     "build": "vite build",
     "start": "node server.mjs",
-    "test": "node --test tests/smoke.test.mjs tests/providers.test.mjs tests/multimodal.test.mjs tests/multimodal-providers.test.mjs tests/agent.test.mjs tests/skills.test.mjs tests/canvasview.test.mjs tests/chatstream.test.mjs",
+    "test": "node --test tests/smoke.test.mjs tests/providers.test.mjs tests/multimodal.test.mjs tests/multimodal-providers.test.mjs tests/agent.test.mjs tests/skills.test.mjs tests/canvasview.test.mjs tests/canvas-graph.test.mjs tests/chatstream.test.mjs",
     "setup": "npm install && npm run build"
   },
   "dependencies": {
