@@ -24,8 +24,7 @@ const argVal = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i 
 const BASE_PORT = Number(argVal('--port') || process.env.PORT || 47700);
 const OPEN = !args.includes('--no-open') && process.env.FKM_NO_OPEN !== '1';
 const DIST = path.join(APP_DIR, 'dist');
-const TOKEN_FILE = path.join(DATA_DIR, '.session-token');
-const TOKEN = (() => { try { const t = fs.readFileSync(TOKEN_FILE, 'utf8').trim(); if (/^[a-f0-9]{48}$/.test(t)) return t; } catch {} const t = crypto.randomBytes(24).toString('hex'); fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(TOKEN_FILE, t); return t; })();
+const TOKEN = crypto.randomBytes(24).toString('hex');
 let PORT = BASE_PORT;
 
 // ---------------------------------------------------------------- helpers
