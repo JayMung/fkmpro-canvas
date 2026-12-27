@@ -74,13 +74,13 @@ Le Guide est aussi intégré dans l’application (menu **Guide**).
 
 ## Où sont mes données ?
 
-Tout est dans le dossier `data/` à côté de l’application (ou celui indiqué par `FKM_DATA`) : canevas, fichiers générés et importés, historique, fiches, skills (`data/skills/*.md`), conversations de l’agent et `settings.json` (tes paramètres et, si tu les as collées, tes clés). Sauvegarde ce dossier ; **ne le publie jamais** (il est exclu par `.gitignore`).
+Tout est dans le dossier `data/` à côté de l’application (ou celui indiqué par `VIDEOWISE_DATA`, anciennement `FKM_DATA`) : canevas, fichiers générés et importés, historique, fiches, skills (`data/skills/*.md`), conversations de l’agent et `settings.json` (tes paramètres et, si tu les as collées, tes clés). Sauvegarde ce dossier ; **ne le publie jamais** (il est exclu par `.gitignore`).
 
 ## Développement
 
 ```bash
 npm install
-FKM_DEV_ORIGIN=http://localhost:5173 node server.mjs --no-open   # API (port 47700)
+VIDEOWISE_DEV_ORIGIN=http://localhost:5173 node server.mjs --no-open   # API (port 47700)
 npm run dev                                                      # interface Vite (port 5173)
 npm test                                                         # 70 tests hors ligne, sans clé ni crédit
 ```

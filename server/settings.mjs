@@ -4,9 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJsonSafe, writeJsonAtomic, registerSecret, HttpError } from './util.mjs';
+import { envValue, envNames } from './env.mjs';
 
 export const APP_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-export const DATA_DIR = path.resolve(process.env.FKM_DATA || path.join(APP_DIR, 'data'));
+export const DATA_DIR = path.resolve(envValue('DATA', path.join(APP_DIR, 'data')));
 const FILE = path.join(DATA_DIR, 'settings.json');
 
 
@@ -16,7 +17,7 @@ function defaults() {
       goodapi: {
         enabled: true,
         baseUrl: 'https://api.goodapi.click',
-        keys: { image: { file: '', key: '' }, text: { file: '', key: '' }, video: { file: '', key: '' } }, // pasted in Paramètres, or a file / FKM_GOODAPI_*_KEY
+        keys: { image: { file: '', key: '' }, text: { file: '', key: '' }, video: { file: '', key: '' } }, // pasted in Paramètres, or a file / VIDEOWISE_GOODAPI_*_KEY (FKM_ legacy)
       },
       guagu: { enabled: true, baseUrl: 'https://chen.guagu.cc', key: { file: '', key: '' } },
       demo: { enabled: true },
@@ -86,7 +87,9 @@ export function resolveKey(spec, envName) {
 }
 // S3 credentials: plain values (an access key id is not "sk-…"), from the settings, a file or the environment.
 function resolvePlain(spec, envName) {
-  if (envName && process.env[envName]) { registerSecret(process.env[envName]); return process.env[envName].trim(); }
+  for (const name of Array.isArray(envName) ? envName : envName ? [envName] : []) {
+    if (name && process.env[name]) { registerSecret(process.env[name]); return process.env[name].trim(); }
+  }
   if (spec?.key && spec.key.trim()) { registerSecret(spec.key.trim()); return spec.key.trim(); }
   if (spec?.file) { try { const v = fs.readFileSync(spec.file, 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/)[0].trim(); if (v) { registerSecret(v); return v; } } catch { /* missing file */ } }
   return '';
@@ -94,8 +97,8 @@ function resolvePlain(spec, envName) {
 // Ready-to-use storage configuration, or null when it is off or incomplete.
 export function storageConfig() {
   const st = getSettings().storage || {};
-  const accessKeyId = resolvePlain(st.accessKeyId, 'FKM_S3_ACCESS_KEY_ID');
-  const secretAccessKey = resolvePlain(st.secretAccessKey, 'FKM_S3_SECRET_ACCESS_KEY');
+  const accessKeyId = resolvePlain(st.accessKeyId, envNames('S3_ACCESS_KEY_ID'));
+  const secretAccessKey = resolvePlain(st.secretAccessKey, envNames('S3_SECRET_ACCESS_KEY'));
   if (!st.enabled || !st.endpoint || !st.bucket || !accessKeyId || !secretAccessKey) return null;
   return { endpoint: st.endpoint, region: st.region || 'auto', bucket: st.bucket, pathStyle: st.pathStyle !== false, prefix: st.prefix || 'fkm-refs/', expiresMinutes: Math.max(15, Math.min(1440, Number(st.expiresMinutes) || 360)), deleteAfter: st.deleteAfter !== false, accessKeyId, secretAccessKey };
 }
@@ -115,14 +118,14 @@ export function publicSettings() {
   const g = s.providers.goodapi;
   return {
     providers: {
-      goodapi: { enabled: !!g.enabled, baseUrl: g.baseUrl, keys: { image: keyInfo(g.keys.image, 'FKM_GOODAPI_IMAGE_KEY'), text: keyInfo(g.keys.text, 'FKM_GOODAPI_TEXT_KEY'), video: keyInfo(g.keys.video, 'FKM_GOODAPI_VIDEO_KEY') } },
-      guagu: { enabled: !!s.providers.guagu.enabled, baseUrl: s.providers.guagu.baseUrl, key: keyInfo(s.providers.guagu.key, 'FKM_GUAGU_KEY') },
+      goodapi: { enabled: !!g.enabled, baseUrl: g.baseUrl, keys: { image: keyInfo(g.keys.image, envNames('GOODAPI_IMAGE_KEY')), text: keyInfo(g.keys.text, envNames('GOODAPI_TEXT_KEY')), video: keyInfo(g.keys.video, envNames('GOODAPI_VIDEO_KEY')) } },
+      guagu: { enabled: !!s.providers.guagu.enabled, baseUrl: s.providers.guagu.baseUrl, key: keyInfo(s.providers.guagu.key, envNames('GUAGU_KEY')) },
       demo: { enabled: !!s.providers.demo.enabled },
     },
     customProviders: (Array.isArray(s.customProviders) ? s.customProviders : []).map((p) => {
       const type = p.type === 'guagu' || p.type === 'zhiying' || p.type === 'wivy' || p.type === 'upup' ? p.type : 'goodapi';
       const base = { id: p.id, type, label: p.label || (type === 'guagu' ? 'Guagu' : type === 'zhiying' ? 'Zhiying' : type === 'wivy' ? 'Wivy' : type === 'upup' ? 'UpUp' : 'GoodAPI'), enabled: !!p.enabled, baseUrl: p.baseUrl || '' };
-      const env = type === 'wivy' ? 'WIVY_API_KEY' : type === 'upup' ? ['UPWOW_API_KEY', 'UPWOW_KEY'] : undefined;
+      const env = type === 'wivy' ? ['VIDEOWISE_WIVY_API_KEY', 'WIVY_API_KEY'] : type === 'upup' ? ['VIDEOWISE_UPWOW_API_KEY', 'UPWOW_API_KEY', 'UPWOW_KEY'] : undefined;
       return type !== 'goodapi'
         ? { ...base, key: keyInfo(p.key, env) }
         : { ...base, keys: { image: keyInfo(p.keys?.image), text: keyInfo(p.keys?.text), video: keyInfo(p.keys?.video) } };
@@ -136,7 +139,7 @@ export function publicSettings() {
     storage: (() => {
       const st = s.storage || {};
       const plain = (spec, env) => { const v = resolvePlain(spec, env); return { file: spec?.file || '', inline: !!(spec?.key && spec.key.trim()), found: !!v, preview: v ? `…${v.slice(-4)}` : '' }; };
-      return { enabled: !!st.enabled, endpoint: st.endpoint || '', region: st.region || 'auto', bucket: st.bucket || '', pathStyle: st.pathStyle !== false, prefix: st.prefix || 'fkm-refs/', expiresMinutes: Number(st.expiresMinutes) || 360, deleteAfter: st.deleteAfter !== false, accessKeyId: plain(st.accessKeyId, 'FKM_S3_ACCESS_KEY_ID'), secretAccessKey: plain(st.secretAccessKey, 'FKM_S3_SECRET_ACCESS_KEY'), ready: !!storageConfig() };
+      return { enabled: !!st.enabled, endpoint: st.endpoint || '', region: st.region || 'auto', bucket: st.bucket || '', pathStyle: st.pathStyle !== false, prefix: st.prefix || 'fkm-refs/', expiresMinutes: Number(st.expiresMinutes) || 360, deleteAfter: st.deleteAfter !== false, accessKeyId: plain(st.accessKeyId, envNames('S3_ACCESS_KEY_ID')), secretAccessKey: plain(st.secretAccessKey, envNames('S3_SECRET_ACCESS_KEY')), ready: !!storageConfig() };
     })(),
     defaults: s.defaults,
     place: s.place || '',
