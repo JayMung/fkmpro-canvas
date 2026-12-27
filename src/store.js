@@ -6,6 +6,7 @@ const listeners = new Set();
 const state = {
   catalog: null, catalogError: null, catalogLoading: false,
   settings: null, balance: null, session: null,
+  auth: { loading: true, enabled: false, user: null },
   theme: localStorage.getItem('fkm.theme') || 'dark',
   toasts: [], dialogs: [],
   agentOpen: false, // in-app agent chat panel

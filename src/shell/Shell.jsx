@@ -5,6 +5,7 @@ import { API } from '../api.js';
 import { go } from '../router.js';
 import { cx, fmtBytes } from '../util.js';
 import CreditWidgets from './CreditWidgets.jsx';
+import AuthMenu from './AuthMenu.jsx';
 
 export async function newCanvas(extra = {}) {
   try { const c = await API.createCanvas({ name: 'Canevas sans titre', ...extra }); go(`/canvas/${c.id}`); }
@@ -60,6 +61,7 @@ export default function Shell({ route, children }) {
         <header className="topbar">
           <div className="credit-slot"><CreditWidgets /></div>
           <button type="button" className="btn ghost small agent-open-btn" onClick={() => setState({ agentOpen: !getState().agentOpen })}><Bot size={15} />Agent</button>
+          <AuthMenu />
           <ThemeToggle />
         </header>
         <div className="page">{children}</div>
