@@ -71,6 +71,12 @@ export const API = {
   quoteJob: (name, input) => call('POST', `/api/providers/${name}/quote`, input),
   stats: () => call('GET', '/api/stats'),
   openDataFolder: () => call('POST', '/api/open-data-folder'),
+  workspace: () => call('GET', '/api/workspace'),
+  wallet: () => call('GET', '/api/wallet'),
+  adminOverview: () => call('GET', '/api/admin/overview'),
+  adminWorkspaces: () => call('GET', '/api/admin/workspaces'),
+  adminAdjustCredits: (key, data) => call('PATCH', `/api/admin/workspaces/${encodeURIComponent(key)}/credits`, data),
+  adminResolveHold: (id, data) => call('POST', `/api/admin/holds/${encodeURIComponent(id)}/resolve`, data),
 
   canvases: () => call('GET', '/api/canvases'),
   createCanvas: (data) => call('POST', '/api/canvases', data),

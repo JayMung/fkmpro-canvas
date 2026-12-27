@@ -67,18 +67,27 @@ Les **skills** se gèrent dans le panneau Agent (bouton ≡) et sont des fichier
 | `VIDEOWISE_AUTH_SECRET` | secret de signature des sessions Better Auth (long et aléatoire ; sinon généré dans `data/.auth-secret`) |
 | `VIDEOWISE_RESEND_API_KEY`, `VIDEOWISE_EMAIL_FROM` | envoi des e-mails (vérification, mot de passe oublié) via Resend |
 | `VIDEOWISE_REQUIRE_EMAIL_VERIFICATION` | `1`/`0` : exiger la vérification e-mail (activé par défaut quand Resend est configuré) |
+| `VIDEOWISE_ADMIN_EMAILS` | e-mails des administrateurs plateforme, séparés par des virgules (promus automatiquement au démarrage et à l’inscription) |
 
 Les anciennes variables `FKM_NO_OPEN`, `FKM_DATA`, `FKM_DEV_ORIGIN`, `FKM_HOST`, `FKM_PUBLIC_URL`, `FKM_ALLOWED_HOSTS`, `FKM_BASIC_USER`, `FKM_BASIC_PASSWORD`, `FKM_GOODAPI_*_KEY`, `FKM_GUAGU_KEY`, `FKM_S3_*` restent lues en secours.
 
 Le serveur n’écoute que sur `127.0.0.1` : l’application n’est pas accessible depuis le réseau. Un seul serveur à la fois peut utiliser un dossier de données (fichier `data/.lock`) ; relancer le lanceur rouvre simplement l’onglet.
 
-## Authentification SaaS (Better Auth + PostgreSQL + Resend)
+## Authentification SaaS, espaces de travail et crédits
 
-Quand `DATABASE_URL` est défini, l’accès à l’application demande un compte (inscription, connexion, mot de passe oublié, vérification d’e-mail). Les sessions sont stockées dans PostgreSQL (`user`, `session`, `account`, `verification`) et envoyées dans un cookie `HttpOnly` / `SameSite=Lax` (`Secure` en HTTPS). Sans base de données, l’application reste en accès local sans compte (comme avant).
+Quand `DATABASE_URL` est défini, l’accès à l’application demande un compte (inscription, connexion, mot de passe oublié, vérification d’e-mail). Les sessions et les organisations sont stockées dans PostgreSQL et envoyées dans un cookie `HttpOnly` / `SameSite=Lax` (`Secure` en HTTPS). Sans base de données, l’application reste en accès local sans compte (comme avant).
 
-Variables utiles : `VIDEOWISE_AUTH_SECRET`, `DATABASE_URL`, `VIDEOWISE_RESEND_API_KEY`, `VIDEOWISE_EMAIL_FROM`, `VIDEOWISE_REQUIRE_EMAIL_VERIFICATION`, `VIDEOWISE_PUBLIC_URL` (obligatoire pour des liens e-mail et des cookies corrects en production) et `VIDEOWISE_ALLOWED_HOSTS`.
+**Espaces de travail (multi-tenant)** : chaque compte dispose d’un espace personnel isolé (`data/workspaces/user_<id>/`). Il peut créer jusqu’à 10 espaces partagés (organisations) et inviter des membres par e-mail (`owner`, `admin`, `member`). Toutes les données — canevas, fichiers, jobs, skills, préréglages, fiches de continuité et conversations de l’agent — sont stockées dans le dossier de l’espace actif et ne sont accessibles qu’aux membres autorisés. Les fichiers sont servis par des URL vérifiées par session et appartenance (`/files/<workspace>/<fichier>`, `/thumbs/<workspace>/<assetId>.jpg`). Les données historiques de la racine sont déplacées automatiquement une seule fois dans l’espace personnel du premier administrateur (marqueur `data/.tenant-migrated`) : sauvegardez le volume `/data` avant la mise à jour.
 
-La protection HTTP Basic (`VIDEOWISE_BASIC_PASSWORD`) est indépendante : vous pouvez la garder pendant la mise en place, puis la retirer une fois la connexion applicative vérifiée. **À ce stade, l’isolation multi-tenant n’est pas encore en place** : tous les comptes partagent les canevas, fichiers et réglages de l’instance. Ne publiez pas l’inscription publique avant l’étape d’isolation des données et des clés/crédits SaaS.
+**Clés API plateforme** : les clés des fournisseurs (`VIDEOWISE_GOODAPI_*_KEY`, `VIDEOWISE_GUAGU_KEY`, `VIDEOWISE_WIVY_API_KEY`, `VIDEOWISE_UPWOW_API_KEY`, stockage S3) restent côté serveur et sont administrées par les administrateurs plateforme dans Paramètres. Elles ne sont jamais renvoyées aux utilisateurs ordinaires ; les cartes APIs, les soldes fournisseurs et le stockage privé sont réservés aux admins. Les membres simples ne règlent que les préférences de leur espace de travail.
+
+**Crédits et quotas SaaS** : chaque espace possède un portefeuille en crédits SaaS (montants stockés en micro-crédits) avec journal des mouvements, réservations, règlements, remboursements et quotas (générations par jour/mois, générations simultanées). Les coûts fournisseurs natifs (`cr`, `$`, `pts`) sont convertis par la table de tarification de la plateforme (Paramètres → Tarification et quotas SaaS) ; les crédits offerts à l’inscription, l’allocation mensuelle et les quotas par défaut y sont configurables, ainsi que les dépassements par espace dans **Administration**. Les générations sont réservées à la création (solde insuffisant → refus 402, quota → refus 429), réglées à la fin et libérées en cas d’échec avant envoi ; un échec ambigu après envoi reste en revue pour décision admin. Les appels `assist` et le chat de l’agent sont facturés au coût texte configuré. `POST /api/jobs` accepte `confirmedCost` en unité fournisseur pour la confirmation de prix ; le montant débité reste calculé côté serveur.
+
+**Rôles plateforme** : `VIDEOWISE_ADMIN_EMAILS` (liste séparée par des virgules) promeut automatiquement les comptes correspondants administrateurs. La page `#/admin` permet de gérer les rôles/bannissements, les espaces, les crédits/quotas et les réservations à vérifier. Les routes `/api/admin/*`, les réglages clés/stockage et `/api/balances` sont refusées aux non-admins.
+
+Variables utiles : `VIDEOWISE_AUTH_SECRET`, `DATABASE_URL`, `VIDEOWISE_RESEND_API_KEY`, `VIDEOWISE_EMAIL_FROM`, `VIDEOWISE_REQUIRE_EMAIL_VERIFICATION`, `VIDEOWISE_ADMIN_EMAILS`, `VIDEOWISE_PUBLIC_URL` (obligatoire pour des liens e-mail et des cookies corrects en production) et `VIDEOWISE_ALLOWED_HOSTS`.
+
+La protection HTTP Basic (`VIDEOWISE_BASIC_PASSWORD`) est indépendante : vous pouvez la garder pendant la mise en place, puis la retirer une fois la connexion applicative vérifiée et les tests d’espaces validate.
 
 ## Données et sauvegarde
 
