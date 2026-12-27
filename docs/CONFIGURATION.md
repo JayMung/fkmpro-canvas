@@ -63,10 +63,22 @@ Les **skills** se gèrent dans le panneau Agent (bouton ≡) et sont des fichier
 | `VIDEOWISE_PUBLIC_URL=https://videowise.studio` | URL publique autorisée (Host + Origin) |
 | `VIDEOWISE_ALLOWED_HOSTS=www.videowise.studio` | hôtes supplémentaires autorisés |
 | `VIDEOWISE_BASIC_USER`, `VIDEOWISE_BASIC_PASSWORD` | protection HTTP Basic optionnelle en déploiement public |
+| `DATABASE_URL` | PostgreSQL : active l’authentification Better Auth (comptes, sessions ; tables migrées au démarrage) |
+| `VIDEOWISE_AUTH_SECRET` | secret de signature des sessions Better Auth (long et aléatoire ; sinon généré dans `data/.auth-secret`) |
+| `VIDEOWISE_RESEND_API_KEY`, `VIDEOWISE_EMAIL_FROM` | envoi des e-mails (vérification, mot de passe oublié) via Resend |
+| `VIDEOWISE_REQUIRE_EMAIL_VERIFICATION` | `1`/`0` : exiger la vérification e-mail (activé par défaut quand Resend est configuré) |
 
 Les anciennes variables `FKM_NO_OPEN`, `FKM_DATA`, `FKM_DEV_ORIGIN`, `FKM_HOST`, `FKM_PUBLIC_URL`, `FKM_ALLOWED_HOSTS`, `FKM_BASIC_USER`, `FKM_BASIC_PASSWORD`, `FKM_GOODAPI_*_KEY`, `FKM_GUAGU_KEY`, `FKM_S3_*` restent lues en secours.
 
 Le serveur n’écoute que sur `127.0.0.1` : l’application n’est pas accessible depuis le réseau. Un seul serveur à la fois peut utiliser un dossier de données (fichier `data/.lock`) ; relancer le lanceur rouvre simplement l’onglet.
+
+## Authentification SaaS (Better Auth + PostgreSQL + Resend)
+
+Quand `DATABASE_URL` est défini, l’accès à l’application demande un compte (inscription, connexion, mot de passe oublié, vérification d’e-mail). Les sessions sont stockées dans PostgreSQL (`user`, `session`, `account`, `verification`) et envoyées dans un cookie `HttpOnly` / `SameSite=Lax` (`Secure` en HTTPS). Sans base de données, l’application reste en accès local sans compte (comme avant).
+
+Variables utiles : `VIDEOWISE_AUTH_SECRET`, `DATABASE_URL`, `VIDEOWISE_RESEND_API_KEY`, `VIDEOWISE_EMAIL_FROM`, `VIDEOWISE_REQUIRE_EMAIL_VERIFICATION`, `VIDEOWISE_PUBLIC_URL` (obligatoire pour des liens e-mail et des cookies corrects en production) et `VIDEOWISE_ALLOWED_HOSTS`.
+
+La protection HTTP Basic (`VIDEOWISE_BASIC_PASSWORD`) est indépendante : vous pouvez la garder pendant la mise en place, puis la retirer une fois la connexion applicative vérifiée. **À ce stade, l’isolation multi-tenant n’est pas encore en place** : tous les comptes partagent les canevas, fichiers et réglages de l’instance. Ne publiez pas l’inscription publique avant l’étape d’isolation des données et des clés/crédits SaaS.
 
 ## Données et sauvegarde
 

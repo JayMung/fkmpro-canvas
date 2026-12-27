@@ -1,9 +1,16 @@
 // Thin client for the local server API. The session token protects every write request.
 let session = null;
 
+export function clearSession() { session = null; }
+function unauthorized() {
+  session = null;
+  window.dispatchEvent(new Event('videowise:unauthorized'));
+}
+
 export async function getSession(force = false) {
   if (!session || force) {
     const r = await fetch('/api/session', { cache: 'no-store' });
+    if (r.status === 401) { unauthorized(); throw new ApiError('Connexion requise — connectez-vous pour continuer.', 401); }
     if (!r.ok) throw new Error('Serveur local injoignable — relance « Lancer-Videowise ».');
     session = await r.json();
   }
@@ -21,6 +28,7 @@ async function call(method, path, body, { raw = false, headers = {}, keepalive =
   }
   let r;
   try { r = await fetch(path, init); } catch { throw new ApiError('Serveur local injoignable — la fenêtre « Videowise » est-elle ouverte ?', 0); }
+  if (r.status === 401) { unauthorized(); const j = await r.json().catch(() => null); throw new ApiError(j?.error || 'Connexion requise — connectez-vous pour continuer.', 401); }
   if (r.status === 403 && !retried) { await getSession(true); return call(method, path, body, { raw, headers, keepalive, retried: true }); }
   const ct = r.headers.get('content-type') || '';
   const data = ct.includes('json') ? await r.json().catch(() => null) : await r.text();
@@ -36,6 +44,7 @@ export async function streamPost(path, body, onEvent, signal, retried = false) {
   let r;
   try { r = await fetch(path, { method: 'POST', headers: { 'X-FKM-Token': s.token, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal, cache: 'no-store' }); }
   catch (e) { if (signal?.aborted) throw e; throw new ApiError('Serveur local injoignable — la fenêtre « Videowise » est-elle ouverte ?', 0); }
+  if (r.status === 401) { unauthorized(); const j = await r.json().catch(() => null); throw new ApiError(j?.error || 'Connexion requise — connectez-vous pour continuer.', 401); }
   if (r.status === 403 && !retried) return streamPost(path, body, onEvent, signal, true); // server restarted: new session token
   if (!r.ok) { const j = await r.json().catch(() => null); throw new ApiError(j?.error || `Erreur ${r.status}`, r.status); }
   const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = '';

@@ -19,6 +19,7 @@ import * as skills from './server/skills.mjs';
 import { HttpError, MIME_BY_EXT, dirSizeAsync, scrub, isSafeId } from './server/util.mjs';
 import { hasFfmpeg, initFfmpeg, ensureThumb, needsThumb, deriveMedia, probeMedia } from './server/media.mjs';
 import { envValue } from './server/env.mjs';
+import { initAuth, authEnabled, authHandler, getAuthSession, closeAuth } from './server/auth.mjs';
 
 const VERSION = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'package.json'), 'utf8')).version;
 const args = process.argv.slice(2);
@@ -79,7 +80,29 @@ const EXTRA_HOSTS = (() => {
   return out;
 })();
 const allowedHosts = () => new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, ...EXTRA_HOSTS]);
-const allowedOrigins = () => new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`, ...PUBLIC_ORIGINS]);
+// Extra Host headers (www., proxy hostname…) are also accepted as browser origins with the public scheme.
+const EXTRA_ORIGINS = (() => {
+  const schemes = new Set();
+  for (const o of PUBLIC_ORIGINS) { try { schemes.add(new URL(o).protocol.replace(/:$/, '')); } catch { /* ignore */ } }
+  if (!schemes.size) schemes.add('http');
+  return EXTRA_HOSTS.flatMap((h) => [...schemes].map((sc) => `${sc}://${h}`));
+})();
+const allowedOrigins = () => new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`, ...PUBLIC_ORIGINS, ...EXTRA_ORIGINS]);
+// Better Auth : URL publique, origines autorisées et base PostgreSQL (DATABASE_URL / VIDEOWISE_DATABASE_URL).
+const AUTH_BASE_URL = PUBLIC_ORIGINS.find((o) => o.startsWith('https://')) || PUBLIC_ORIGINS[0] || `http://127.0.0.1:${BASE_PORT}`;
+const AUTH_DATABASE_URL = envValue('DATABASE_URL') || process.env.DATABASE_URL || '';
+const AUTH_ORIGINS = [...new Set([
+  ...PUBLIC_ORIGINS,
+  ...EXTRA_ORIGINS,
+  `http://127.0.0.1:${BASE_PORT}`, `http://localhost:${BASE_PORT}`,
+].filter(Boolean))];
+function authOriginAllowed(req) {
+  const origin = req.headers.origin;
+  let o = origin || '';
+  if (!o && req.headers.referer) { try { o = new URL(req.headers.referer).origin; } catch { /* ignore */ } }
+  if (!o) return true; // non-browser client; Better Auth still rejects cookie requests with no origin
+  return allowedOrigins().has(o);
+}
 // Optional HTTP Basic Auth gate for public deployments (VIDEOWISE_BASIC_PASSWORD; user defaults to "videowise").
 const BASIC_USER = envValue('BASIC_USER', 'videowise');
 const BASIC_HASH = (() => {
@@ -255,7 +278,15 @@ const server = http.createServer(async (req, res) => {
     if (!allowedHosts().has(String(req.headers.host || '').toLowerCase())) return send(res, 421, 'Hôte refusé');
     const url = new URL(req.url, `http://${req.headers.host}`);
     let p; try { p = decodeURIComponent(url.pathname); } catch { return send(res, 400, 'Adresse invalide'); }
+    if (p === '/api/auth/status') return send(res, 200, { enabled: authEnabled() });
+    if (authEnabled() && p.startsWith('/api/auth/')) {
+      if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS' && !authOriginAllowed(req)) return send(res, 403, { error: 'Origine refusée' });
+      return authHandler()(req, res);
+    }
     if (p.startsWith('/api/')) {
+      const authSess = authEnabled() ? await getAuthSession(req) : null;
+      if (authEnabled() && !authSess) return send(res, 401, { error: 'Connexion requise — connectez-vous pour continuer.' });
+      req.auth = authSess;
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         const origin = req.headers.origin;
         if ((origin && !allowedOrigins().has(origin)) || req.headers['x-fkm-token'] !== TOKEN) return send(res, 403, { error: 'Session expirée — recharge la page (F5).' });
@@ -273,12 +304,14 @@ const server = http.createServer(async (req, res) => {
       return send(res, 404, { error: 'Route inconnue' });
     }
     if (p.startsWith('/thumbs/')) { // light JPEG preview of a big image, created on first request
+      if (authEnabled() && !(await getAuthSession(req))) return send(res, 401, 'Connexion requise');
       const id = path.basename(p).replace(/\.jpg$/i, '');
       let a = null; try { a = store.getAsset(id); } catch { return send(res, 404, 'Introuvable'); }
       const t = await ensureThumb(a, store.assetPath(a)).catch(() => null);
       return serveFile(req, res, t || store.assetPath(a), { immutable: !!t || !needsThumb(a) }); // a failed thumbnail is retried next time
     }
     if (p.startsWith('/files/')) {
+      if (authEnabled() && !(await getAuthSession(req))) return send(res, 401, 'Connexion requise');
       const name = path.basename(p);
       if (!/^as_[a-z0-9]+[\w.-]*$/i.test(name)) return send(res, 404, 'Introuvable');
       return serveFile(req, res, path.join(store.DIRS.files, name), { immutable: true });
@@ -359,7 +392,7 @@ server.on('listening', () => {
   getCatalog().then((c) => console.log(`  Modèles : ${c.image.length} image · ${c.video.length} vidéo · ${c.text.length} texte`)).catch(() => {});
   openBrowser(url);
 });
-function stop() { shutdownJobs(); try { store.flushAll(); } catch {} dropLock(); process.exit(0); }
+function stop() { shutdownJobs(); try { store.flushAll(); } catch {} dropLock(); closeAuth().catch(() => {}); process.exit(0); }
 process.on('SIGINT', stop); process.on('SIGTERM', stop); process.on('SIGHUP', stop); process.on('SIGBREAK', stop);
 process.on('exit', dropLock);
 process.on('unhandledRejection', (e) => console.error('[promesse]', scrub(e?.stack || e)));
@@ -368,5 +401,12 @@ process.on('uncaughtException', (e) => { console.error('[erreur inattendue]', sc
 
 await checkLock();
 await initFfmpeg(); // detected once here, never in the middle of a request
+try {
+  const a = await initAuth({ baseURL: AUTH_BASE_URL, trustedOrigins: AUTH_ORIGINS, databaseUrl: AUTH_DATABASE_URL });
+  if (a.enabled) console.log(`  Auth : Better Auth (${a.storage})${a.requireEmailVerification ? ' — vérification e-mail requise' : ''}${a.resend ? ' — Resend configuré' : ''}`);
+} catch (e) {
+  console.error(`[auth] initialisation impossible : ${scrub(e?.message || e)}`);
+  process.exit(1);
+}
 PORT = BASE_PORT;
 server.listen(PORT, LISTEN_HOST);
