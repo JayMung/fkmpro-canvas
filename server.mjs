@@ -25,9 +25,8 @@ const argVal = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i 
 const BASE_PORT = Number(argVal('--port') || process.env.PORT || 47700);
 const OPEN = !args.includes('--no-open') && process.env.FKM_NO_OPEN !== '1';
 const DIST = path.join(APP_DIR, 'dist');
-const TOKEN_FILE = path.join(DATA_DIR, '.session-token');
-// A fresh session token on every start (open tabs recover it after the 403 retry); file kept 0600.
-const TOKEN = (() => { const t = crypto.randomBytes(24).toString('hex'); fs.mkdirSync(DATA_DIR, { recursive: true }); try { fs.writeFileSync(TOKEN_FILE, t, { mode: 0o600 }); fs.chmodSync(TOKEN_FILE, 0o600); } catch { /* read-only data folder: the token still works for this run */ } return t; })();
+// A fresh session token on every start, never persisted to disk.
+const TOKEN = crypto.randomBytes(24).toString('hex');
 let PORT = BASE_PORT;
 
 // ---------------------------------------------------------------- helpers
