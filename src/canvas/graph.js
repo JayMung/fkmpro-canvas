@@ -3,7 +3,7 @@ import { currentOutput } from '../util.js';
 
 export const GEN_KEYS = ['outputs', 'current', 'status', 'progress', 'statusText', 'error', 'jobId', 'modelLabel'];
 export const busyStatus = (s) => s === 'queued' || s === 'running';
-export const isGenerator = (n) => !!n && ['image', 'video', 'text'].includes(n.type);
+export const isGenerator = (n) => !!n && ['image', 'video', 'text', 'audio'].includes(n.type);
 
 // 'missing' is checked again at each load (a server restart must not mark files deleted forever).
 export const cleanData = (d) => (d?.outputs?.some((o) => o.missing) ? { ...d, outputs: d.outputs.map(({ missing, ...o }) => o) } : d);
