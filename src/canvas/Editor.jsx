@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from 'react';
 import { flushSync } from 'react-dom';
 import { ReactFlow, Background, BackgroundVariant, MiniMap, useNodesState, useEdgesState, useReactFlow, useViewport, addEdge, SelectionMode } from '@xyflow/react';
-import { Plus, Keyboard, Layers, Scan, History, Eraser, PanelLeftClose, PanelLeftOpen, Minus, Type, Image as ImageIcon, Video, Music, Upload, Home, Undo2, Redo2, Map as MapIcon, Copy, Trash2, Star, Download, Maximize2, Sparkles, Clipboard, MousePointerSquareDashed, Ungroup, Group, Check, CloudOff, Loader2, LayoutGrid, RefreshCw, Columns2, WandSparkles, BookUser, Calculator, Table2, Clapperboard, Scissors, Film, Move3d, Camera, Bot, Box as BoxIcon } from 'lucide-react';
+import { Plus, Keyboard, Layers, Scan, History, Eraser, PanelLeftClose, PanelLeftOpen, Minus, Type, Image as ImageIcon, Video, Music, Upload, Home, Undo2, Redo2, Map as MapIcon, Copy, Trash2, Star, Download, Maximize2, Sparkles, Clipboard, MousePointerSquareDashed, Ungroup, Group, Check, CloudOff, Loader2, LayoutGrid, RefreshCw, Columns2, WandSparkles, BookUser, Calculator, Table2, Clapperboard, Scissors, Film, Move3d, Camera, Bot, Box as BoxIcon, AlignStartVertical } from 'lucide-react';
 import { API } from '../api.js';
 import { go } from '../router.js';
 import { useApp, getState, setState, toast, confirmDialog, prefs } from '../store.js';
@@ -31,6 +31,7 @@ import CreditOptimizer from './CreditOptimizer.jsx';
 import ImageEditMenu from './ImageEditMenu.jsx';
 import { REF_ROLES, roleSupport, roleLabel } from '../shared/multimodal.js';
 import { normalizeSpec } from '../shared/previz.js';
+import { organizeCanvasLayout } from '../shared/canvasLayout.js';
 
 // Three.js (≈ 600 kB) is only loaded when the user opens the Prévis 3D studio.
 const Previz3D = lazy(() => import('./Previz3D.jsx'));
@@ -808,6 +809,34 @@ export default function Editor({ doc, query }) {
     }));
     markDirty();
   }
+  // Automatic canvas organisation: images together, videos together, notes/texts together, audios together,
+  // existing groups kept intact. Links and contents are untouched; one Ctrl Z restores the previous layout.
+  function organizeCanvas() {
+    if (!nodesRef.current.length) { toast('Aucun nœud à organiser.', 'info'); return; }
+    const layout = organizeCanvasLayout(nodesRef.current, (n) => {
+      const measured = rf.getInternalNode(n.id)?.measured;
+      if (measured?.width && measured?.height) return { w: measured.width, h: measured.height };
+      const sz = nodeSize(n);
+      // Off-screen nodes may not be measured yet (onlyRenderVisibleElements): estimate a safe size from type/ratio.
+      if (n.type === 'image' || n.type === 'video') {
+        const out = currentOutput(n);
+        const ratio = String(n.data?.params?.ratio || (out?.width && out?.height ? `${out.width}:${out.height}` : null) || (n.type === 'image' ? '1:1' : '16:9'));
+        const [rw, rh] = ratio.split(':').map(Number);
+        const content = rw && rh ? (sz.w * rh) / rw : sz.w * 0.56;
+        return { w: sz.w, h: Math.max(sz.h, Math.round(content) + 84) };
+      }
+      if (n.type === 'text') return { w: sz.w, h: Math.max(sz.h, 220) };
+      if (n.type === 'audio') return { w: sz.w, h: Math.max(sz.h, 170) };
+      return sz;
+    });
+    if (!layout.changed) { toast('Le canevas est déjà rangé par type.', 'info'); return; }
+    record();
+    setNodes((ns) => ns.map((n) => (layout.positions[n.id] ? { ...n, position: layout.positions[n.id] } : n)));
+    markDirty();
+    const summary = layout.sections.map((sec) => `${sec.count} ${sec.count > 1 ? sec.many : sec.one}`).join(' · ');
+    toast(`Canevas réorganisé : ${summary}.`, 'success', 5000);
+    requestAnimationFrame(() => { setTimeout(() => { try { rf.fitView(fitOptions({ duration: 450 })); } catch { /* canvas closed */ } }, 70); });
+  }
   async function clearCanvas() {
     if (!nodesRef.current.length) return;
     const ok = await confirmDialog({ title: 'Vider le canevas ?', message: 'Tous les nœuds et liens seront retirés (Ctrl Z pour annuler). Les fichiers restent disponibles dans la bibliothèque.', confirmLabel: 'Vider', danger: true });
@@ -1077,6 +1106,11 @@ export default function Editor({ doc, query }) {
     { title: 'Fichiers' },
     { icon: Upload, label: 'Importer depuis le PC…', onClick: () => pickFiles((f) => importFiles(f, pos)) },
     { icon: Layers, label: 'Depuis la bibliothèque…', onClick: () => { setLibraryTarget(null); setPanel('library'); } },
+    ...(pos ? [] : [
+      'divider',
+      { title: 'Organisation' },
+      { icon: AlignStartVertical, label: 'Réorganiser le canevas par type', onClick: organizeCanvas },
+    ]),
   ];
   const plusMenu = useCallback((id, e) => setMenu({
     point: { x: e.clientX, y: e.clientY },
@@ -1184,6 +1218,7 @@ export default function Editor({ doc, query }) {
         { icon: Copy, label: 'Dupliquer', hint: 'Ctrl D', onClick: duplicate },
         multi && { icon: Group, label: 'Grouper', hint: 'Ctrl G', onClick: groupSelection },
         (n.type === 'group' || n.parentId) && { icon: Ungroup, label: 'Dégrouper', hint: 'Ctrl Maj G', onClick: ungroupSelection },
+        { icon: AlignStartVertical, label: 'Réorganiser le canevas par type', onClick: organizeCanvas },
         'divider',
         { icon: Trash2, label: 'Supprimer', hint: 'Suppr', danger: true, onClick: deleteSelection },
       ].filter(Boolean),
@@ -1489,6 +1524,7 @@ export default function Editor({ doc, query }) {
         'divider',
         clipboardRef.current && { icon: Clipboard, label: 'Coller ici', onClick: () => pasteData(clipboardRef.current, pos) },
         { icon: MousePointerSquareDashed, label: 'Tout sélectionner', hint: 'Ctrl A', onClick: () => setNodes((ns) => ns.map((n) => ({ ...n, selected: true }))) },
+        { icon: AlignStartVertical, label: 'Réorganiser le canevas par type', onClick: organizeCanvas },
         { icon: Scan, label: 'Ajuster la vue', hint: 'Maj 1', onClick: () => rf.fitView(fitOptions()) },
       ].filter(Boolean),
     });
@@ -1538,6 +1574,7 @@ export default function Editor({ doc, query }) {
             <IconButton icon={BookUser} label="Continuité : personnages, décors (K)" onClick={() => setMm({ type: 'continuity' })} />
             <IconButton icon={Table2} label="Capacités des modèles vidéo" onClick={() => setMm({ type: 'caps' })} />
             <IconButton icon={Calculator} label="Optimiseur de crédits" onClick={() => setMm({ type: 'optimizer' })} />
+            <IconButton icon={AlignStartVertical} label="Réorganiser le canevas par type" onClick={organizeCanvas} disabled={!nodes.length} />
             <IconButton icon={Scan} label="Ajuster la vue (Maj 1)" onClick={() => rf.fitView(fitOptions())} />
             <IconButton icon={History} label="Historique des générations" onClick={() => setPanel('history')} />
             <span className="tb-sep" />
