@@ -6,15 +6,28 @@ import crypto from 'node:crypto';
 import { Pool } from 'pg';
 import { betterAuth } from 'better-auth';
 import { fromNodeHeaders, toNodeHandler } from 'better-auth/node';
+import { admin, organization } from 'better-auth/plugins';
 import { getMigrations } from 'better-auth/db/migration';
 import { envValue } from './env.mjs';
 import { DATA_DIR } from './settings.mjs';
 import { scrub } from './util.mjs';
+import { setSaasMode, personalKey, orgKey, parseWorkspaceKey } from './workspace.mjs';
 
 let auth = null;
 let handler = null;
 let pool = null;
 let enabled = false;
+
+export function getAuthPool() { return pool; }
+export async function getAuthContext() { return auth ? await auth.$context : null; }
+
+const adminEmailSet = () => new Set(String(envValue('ADMIN_EMAILS') || process.env.VIDEOWISE_ADMIN_EMAILS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+export function isAdminUser(user) {
+  if (!user) return false;
+  const roles = String(user.role || '').split(',').map((s) => s.trim().toLowerCase());
+  return roles.includes('admin');
+}
+export function adminEmails() { return adminEmailSet(); }
 
 const flagOn = (v) => ['1', 'true', 'yes', 'on'].includes(String(v || '').toLowerCase());
 const resendKey = () => envValue('RESEND_API_KEY') || process.env.RESEND_API_KEY || '';
@@ -81,10 +94,83 @@ function emailText({ title, intro, url, cta, note }) {
 
 export function authEnabled() { return enabled; }
 
+async function promoteAdmins() {
+  const emails = adminEmailSet();
+  if (!emails.size || !auth) return;
+  try {
+    const ctx = await auth.$context;
+    const adapter = ctx.internalAdapter;
+    for (const email of emails) {
+      const found = await adapter.findUserByEmail(email);
+      if (found?.user && !isAdminUser(found.user)) await adapter.updateUser(found.user.id, { role: 'admin' });
+    }
+  } catch (e) { console.warn('[auth] promotion admin impossible :', scrub(e?.message || e)); }
+}
+
+// Workspace active dérivé de la session Better Auth (jamais d'un identifiant fourni par le client).
+export async function workspaceContextForSession(req, sess) {
+  if (!enabled || !auth || !sess?.user) return null;
+  const headers = fromNodeHeaders(req.headers);
+  let orgId = sess.session?.activeOrganizationId || null;
+  let workspaceRole = 'owner';
+  if (orgId) {
+    try {
+      const member = await auth.api.getActiveMember({ headers });
+      if (!member || String(member.organizationId) !== String(orgId)) orgId = null;
+      else workspaceRole = String(member.role || 'member');
+    } catch { orgId = null; }
+  }
+  if (workspaceRole.includes('owner')) workspaceRole = 'owner';
+  else if (workspaceRole.includes('admin')) workspaceRole = 'admin';
+  else workspaceRole = 'member';
+  const forced = adminEmailSet().has(String(sess.user.email || '').toLowerCase());
+  if (forced && !isAdminUser(sess.user)) {
+    try { await auth.$context.then((ctx) => ctx.internalAdapter.updateUser(sess.user.id, { role: 'admin' })); sess.user = { ...sess.user, role: 'admin' }; } catch { /* best effort */ }
+  }
+  return {
+    key: orgId ? orgKey(orgId) : personalKey(sess.user.id),
+    type: orgId ? 'organization' : 'personal',
+    userId: sess.user.id, orgId: orgId || null,
+    workspaceRole, isAdmin: isAdminUser(sess.user),
+    user: sess.user, session: sess.session,
+    saas: true,
+  };
+}
+
+export async function userCanAccessWorkspace(req, sess, workspaceKey) {
+  if (!enabled || !auth || !sess?.user) return false;
+  try {
+    const parsed = parseWorkspaceKey(workspaceKey);
+    if (parsed.type === 'personal') return String(parsed.userId) === String(sess.user.id);
+    if (parsed.type === 'organization') {
+      const orgs = await auth.api.listOrganizations({ headers: fromNodeHeaders(req.headers) });
+      return (Array.isArray(orgs) ? orgs : []).some((o) => String(o.id) === String(parsed.orgId));
+    }
+  } catch { /* refuse */ }
+  return false;
+}
+
+export async function listWorkspaceOptions(req, sess) {
+  if (!enabled || !auth || !sess?.user) return [];
+  const headers = fromNodeHeaders(req.headers);
+  let orgs = [];
+  try { orgs = await auth.api.listOrganizations({ headers }); } catch { orgs = []; }
+  const roleByOrg = new Map();
+  try {
+    const ctx = await auth.$context;
+    const rows = await ctx.adapter.findMany({ model: 'member', where: [{ field: 'userId', value: sess.user.id }], limit: 100 });
+    for (const row of rows || []) roleByOrg.set(String(row.organizationId), row.role || 'member');
+  } catch { /* fallback role below */ }
+  const active = sess.session?.activeOrganizationId || null;
+  const personal = { key: personalKey(sess.user.id), type: 'personal', id: null, name: 'Personnel', slug: null, role: 'owner', active: !active };
+  return [personal, ...(Array.isArray(orgs) ? orgs : []).map((o) => ({ key: orgKey(o.id), type: 'organization', id: o.id, name: o.name, slug: o.slug || null, role: roleByOrg.get(String(o.id)) || 'member', active: o.id === active }))];
+}
+
 export async function initAuth({ baseURL, trustedOrigins, databaseUrl }) {
   enabled = false; auth = null; handler = null;
   const useMemory = !databaseUrl && flagOn(envValue('AUTH_MEMORY'));
-  if (!databaseUrl && !useMemory) return { enabled: false };
+  if (!databaseUrl && !useMemory) { setSaasMode(false); return { enabled: false }; }
+  setSaasMode(true);
   if (baseURL) _from = envValue('EMAIL_FROM') || process.env.EMAIL_FROM || `Videowise <no-reply@${new URL(baseURL).hostname}>`;
   const secret = authSecret();
   if (databaseUrl) {
@@ -139,6 +225,40 @@ export async function initAuth({ baseURL, trustedOrigins, databaseUrl }) {
       expiresIn: 3600,
     },
     session: { expiresIn: 60 * 60 * 24 * 30, updateAge: 60 * 60 * 24, cookieCache: { enabled: false } },
+    databaseHooks: {
+      user: {
+        create: {
+          before: async (user) => {
+            if (adminEmailSet().has(String(user.email || '').toLowerCase())) return { data: { ...user, role: 'admin' } };
+            return undefined;
+          },
+        },
+      },
+    },
+    plugins: [
+      admin({ defaultRole: 'user', adminRoles: ['admin'] }),
+      organization({
+        allowUserToCreateOrganization: true,
+        organizationLimit: 10,
+        creatorRole: 'owner',
+        membershipLimit: 100,
+        invitationExpiresIn: 60 * 60 * 24 * 7,
+        sendInvitationEmail: async ({ id, role, email, organization: org, inviter }) => {
+          const esc = (v) => String(v || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+          const orgName = esc(org?.name || 'un espace de travail');
+          const inviterName = esc(inviter?.user?.name || inviter?.user?.email || 'Un membre');
+          const url = `${String(baseURL || '').replace(/\/+$/, '')}/#/accept-invitation?id=${encodeURIComponent(id)}`;
+          const content = {
+            title: `Invitation à rejoindre ${orgName}`,
+            intro: `Bonjour, ${inviterName} vous invite à rejoindre l’espace de travail « ${orgName} » sur ${esc(appName())} avec le rôle ${esc(role)}. Ce lien expire dans 7 jours.`,
+            url,
+            cta: 'Accepter l’invitation',
+            note: 'Si vous n’attendiez pas cette invitation, ignorez simplement cet e-mail.',
+          };
+          await sendEmail({ to: email, subject: `Invitation à rejoindre ${orgName} — ${appName()}`, html: emailHtml(content), text: emailText(content) });
+        },
+      }),
+    ],
     rateLimit: {
       enabled: true, window: 60, max: 120,
       customRules: {
@@ -154,6 +274,7 @@ export async function initAuth({ baseURL, trustedOrigins, databaseUrl }) {
   auth = betterAuth(options);
   handler = toNodeHandler(auth);
   enabled = true;
+  await promoteAdmins();
   return { enabled: true, storage: pool ? 'postgres' : 'memory', requireEmailVerification: requireVerification, resend: hasResend };
 }
 
@@ -167,4 +288,5 @@ export async function getAuthSession(req) {
 export async function closeAuth() {
   try { await pool?.end(); } catch { /* ignore */ }
   pool = null; auth = null; handler = null; enabled = false;
+  setSaasMode(false);
 }
