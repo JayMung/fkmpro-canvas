@@ -14,13 +14,16 @@ Chaque clé peut être donnée de trois façons. Ordre de priorité : **variable
 
 Le fichier peut contenir la clé seule (`sk-…`), une ligne `api_key = "sk-…"` ou un JSON `{ "key": "sk-…" }`. Dans tous les cas la clé est lue par le serveur local et **jamais envoyée au navigateur** : l’interface n’affiche que ses 4 derniers caractères, et les messages d’erreur sont nettoyés de tout ce qui ressemble à une clé.
 
+Les variables préfixées **`VIDEOWISE_`** sont préférées ; les anciennes variables **`FKM_`** restent acceptées en alias.
+
 | Variable | Usage |
 |---|---|
-| `FKM_GOODAPI_IMAGE_KEY` | GoodAPI — jeton images |
-| `FKM_GOODAPI_TEXT_KEY` | GoodAPI — jeton texte (Améliorer, Storyboard, nœuds Texte, **agent**) |
-| `FKM_GOODAPI_VIDEO_KEY` | GoodAPI — jeton vidéo |
-| `FKM_GUAGU_KEY` | Guagu |
-| `FKM_S3_ACCESS_KEY_ID`, `FKM_S3_SECRET_ACCESS_KEY` | stockage privé des références (voir plus bas) |
+| `VIDEOWISE_GOODAPI_IMAGE_KEY` | GoodAPI — jeton images |
+| `VIDEOWISE_GOODAPI_TEXT_KEY` | GoodAPI — jeton texte (Améliorer, Storyboard, nœuds Texte, **agent**) |
+| `VIDEOWISE_GOODAPI_VIDEO_KEY` | GoodAPI — jeton vidéo |
+| `VIDEOWISE_GUAGU_KEY` | Guagu |
+| `VIDEOWISE_WIVY_API_KEY`, `VIDEOWISE_UPWOW_API_KEY` | Wivy et UpUp (les noms `WIVY_API_KEY`, `UPWOW_API_KEY` restent acceptés) |
+| `VIDEOWISE_S3_ACCESS_KEY_ID`, `VIDEOWISE_S3_SECRET_ACCESS_KEY` | stockage privé des références (voir plus bas) |
 
 ## Fournisseurs
 
@@ -53,9 +56,15 @@ Les **skills** se gèrent dans le panneau Agent (bouton ≡) et sont des fichier
 | Option | Effet |
 |---|---|
 | `--port 47800` ou `PORT=47800` | port d’écoute (47700 par défaut ; le suivant libre est pris si besoin) |
-| `--no-open` ou `FKM_NO_OPEN=1` | ne pas ouvrir le navigateur au démarrage |
-| `FKM_DATA=D:\MesDonnees\fkm` | dossier de données (par défaut `data/` à côté de l’app) |
-| `FKM_DEV_ORIGIN=http://localhost:5173` | autorise l’interface de développement Vite |
+| `--no-open` ou `VIDEOWISE_NO_OPEN=1` | ne pas ouvrir le navigateur au démarrage |
+| `VIDEOWISE_DATA=D:\MesDonnees\fkm` | dossier de données (par défaut `data/` à côté de l’app) |
+| `VIDEOWISE_DEV_ORIGIN=http://localhost:5173` | autorise l’interface de développement Vite |
+| `VIDEOWISE_HOST=127.0.0.1` | interface d’écoute (`0.0.0.0` derrière un proxy/conteneur) |
+| `VIDEOWISE_PUBLIC_URL=https://videowise.studio` | URL publique autorisée (Host + Origin) |
+| `VIDEOWISE_ALLOWED_HOSTS=www.videowise.studio` | hôtes supplémentaires autorisés |
+| `VIDEOWISE_BASIC_USER`, `VIDEOWISE_BASIC_PASSWORD` | protection HTTP Basic optionnelle en déploiement public |
+
+Les anciennes variables `FKM_NO_OPEN`, `FKM_DATA`, `FKM_DEV_ORIGIN`, `FKM_HOST`, `FKM_PUBLIC_URL`, `FKM_ALLOWED_HOSTS`, `FKM_BASIC_USER`, `FKM_BASIC_PASSWORD`, `FKM_GOODAPI_*_KEY`, `FKM_GUAGU_KEY`, `FKM_S3_*` restent lues en secours.
 
 Le serveur n’écoute que sur `127.0.0.1` : l’application n’est pas accessible depuis le réseau. Un seul serveur à la fois peut utiliser un dossier de données (fichier `data/.lock`) ; relancer le lanceur rouvre simplement l’onglet.
 
@@ -63,7 +72,7 @@ Le serveur n’écoute que sur `127.0.0.1` : l’application n’est pas accessi
 
 `data/` contient : `canvases/` (un fichier par canevas) et `canvases.json` (leur liste), `folders.json`, `files/` (images, vidéos, audios), `assets.json` (index des fichiers), `thumbs/` et `refcache/` (copies allégées, recréables), `jobs.json` (historique des générations), `continuity.json` (fiches), `presets.json` (tes préréglages), `skills/`, `agent/` (conversations), `transport.json` (liens de références temporaires), `trash/` (éléments supprimés) et `settings.json`.
 
-Pour sauvegarder : arrête l’application et copie le dossier `data/`. Pour déménager : copie `data/` dans la nouvelle installation (ou pointe `FKM_DATA` dessus). Ne mets jamais `data/` dans un dépôt Git : il contient tes fichiers et peut contenir tes clés.
+Pour sauvegarder : arrête l’application et copie le dossier `data/`. Pour déménager : copie `data/` dans la nouvelle installation (ou pointe `VIDEOWISE_DATA` dessus). Ne mets jamais `data/` dans un dépôt Git : il contient tes fichiers et peut contenir tes clés.
 
 ## ffmpeg
 

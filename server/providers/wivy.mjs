@@ -507,7 +507,7 @@ export function parseWivyAudioMode(item, modeObj) {
 }
 
 // ------------------------------------------------------------------ provider instance
-export function createWivyProvider(getConf, { name = 'wivy', label = 'Wivy', type = 'wivy', env = 'WIVY_API_KEY', defaultBase = 'https://wivy.ai' } = {}) {
+export function createWivyProvider(getConf, { name = 'wivy', label = 'Wivy', type = 'wivy', env = ['VIDEOWISE_WIVY_API_KEY', 'WIVY_API_KEY'], defaultBase = 'https://wivy.ai' } = {}) {
   const conf = () => getConf() || {};
   const origin = () => {
     let b = String(conf().baseUrl || defaultBase).trim().replace(/\/+$/, '');
