@@ -19,6 +19,7 @@ import Composer from './Composer.jsx';
 import Lightbox from './Lightbox.jsx';
 import { makeNode, nodeFromAsset, outputFromAsset, buildTextPrompt, widthFor } from './factory.js';
 import { SHORTCUTS } from './shortcuts.js';
+import useCanvasAutosave from './useCanvasAutosave.js';
 import AssetLibrary from '../panels/AssetLibrary.jsx';
 import HistoryPanel from '../panels/HistoryPanel.jsx';
 import CompareView from '../Compare.jsx';
@@ -29,6 +30,7 @@ import VideoTools from './VideoTools.jsx';
 import CreditOptimizer from './CreditOptimizer.jsx';
 import { REF_ROLES, roleSupport } from '../shared/multimodal.js';
 import useCanvasAgentTools from './useCanvasAgentTools.js';
+import { busyStatus, isGenerator, cleanNode, cleanEdge, parentsFirst, mergeGen, coverOf, sameGraph, findFreeSpot, copyGraphData } from './graph.js';
 
 const edgeTypes = { flow: FlowEdge };
 // Stable props for React Flow (inline arrays would make it re-register its key listeners on every render).
@@ -39,52 +41,11 @@ const RF_PAN_BUTTONS = [1];
 const RF_LINE_STYLE = { stroke: 'var(--accent)', strokeWidth: 2 };
 const RF_EDGE_OPTIONS = { type: 'flow' };
 const overlayOpen = () => !!document.querySelector('.modal-backdrop, .lightbox');
-const busyStatus = (s) => s === 'queued' || s === 'running';
 const ORPHAN_GRACE = 60000; // a busy node without job id gets this long for its job to show up on the server
-const GEN_KEYS = ['outputs', 'current', 'status', 'progress', 'statusText', 'error', 'jobId', 'modelLabel'];
-const isGenerator = (n) => !!n && ['image', 'video', 'text'].includes(n.type);
 const isEditable = (el) => !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
 const focusComposer = (delay = 120) => setTimeout(() => document.querySelector('.canvas-composer textarea')?.focus(), delay);
 // Fit the view inside the free area (toolbar on the left, header on top, composer at the bottom).
 const fitOptions = (extra = {}) => ({ padding: { top: '96px', left: '96px', right: '64px', bottom: document.querySelector('.canvas-composer') ? '290px' : '84px' }, duration: 300, ...extra });
-
-// 'missing' is checked again at each load (a server restart must not mark files deleted forever).
-const cleanData = (d) => (d?.outputs?.some((o) => o.missing) ? { ...d, outputs: d.outputs.map(({ missing, ...o }) => o) } : d);
-function cleanNode(n) {
-  const o = { id: n.id, type: n.type, position: { x: Math.round(n.position.x), y: Math.round(n.position.y) }, data: cleanData(n.data) };
-  if (n.width) o.width = Math.round(n.width);
-  if (n.height) o.height = Math.round(n.height);
-  if (n.parentId) { o.parentId = n.parentId; if (n.extent) o.extent = n.extent; }
-  if (n.zIndex !== undefined) o.zIndex = n.zIndex;
-  if (n.style) o.style = n.style;
-  return o;
-}
-// The role of a reference (identité, caméra, voix…) lives on its link; nothing else of the edge data is saved.
-const cleanEdge = (e) => ({ id: e.id, source: e.source, target: e.target, type: 'flow', ...(e.sourceHandle ? { sourceHandle: e.sourceHandle } : {}), ...(e.targetHandle ? { targetHandle: e.targetHandle } : {}), ...(e.data?.role && e.data.role !== 'auto' ? { data: { role: e.data.role, kind: e.data.kind } } : {}) });
-// React Flow needs parent (group) nodes before their children.
-const parentsFirst = (ns) => [...ns.filter((n) => n.type === 'group'), ...ns.filter((n) => n.type !== 'group')];
-
-// Undo/redo must never lose a generation result: the job state comes from the current node, and every
-// output that arrived after the snapshot was taken (stamped addedAt) is kept on top of the snapshot's outputs.
-function mergeGen(snapNode, cur, at = 0) {
-  if (!cur) return { ...snapNode, selected: false };
-  const data = { ...snapNode.data };
-  for (const k of GEN_KEYS) if (k !== 'outputs' && k !== 'current' && k in cur.data) data[k] = cur.data[k];
-  const have = new Set((data.outputs || []).map((o) => o.id));
-  const newer = (cur.data.outputs || []).filter((o) => !have.has(o.id) && (o.addedAt || 0) > at);
-  if (newer.length) { data.outputs = [...(data.outputs || []), ...newer]; data.current = data.outputs.length - 1; }
-  if (cur.type === 'text' && (cur.data.jobId !== snapNode.data.jobId || (cur.data.textAt || 0) > at)) { data.text = cur.data.text; data.versions = cur.data.versions; data.textAt = cur.data.textAt; }
-  // Keep React Flow's measured size: the DOM node is reused, so it will not be re-measured, and an
-  // unmeasured node hides its edges.
-  return { ...snapNode, data, selected: cur.selected, ...(cur.measured ? { measured: cur.measured } : {}) };
-}
-function coverOf(nodes) {
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    const o = currentOutput(nodes[i]);
-    if (nodes[i].type === 'image' && o && !o.missing) return o.id;
-  }
-  return null;
-}
 
 function ZoomBar({ onUndo, onRedo, canUndo, canRedo, minimap, setMinimap }) {
   const rf = useReactFlow();
@@ -111,7 +72,6 @@ export default function Editor({ doc, query }) {
   const [nodes, setNodes, onNodesChangeBase] = useNodesState(parentsFirst(doc.nodes || []));
   const [edges, setEdges, onEdgesChangeBase] = useEdgesState((doc.edges || []).map(cleanEdge));
   const [name, setName] = useState(doc.name);
-  const [saveState, setSaveState] = useState('saved');
   const [panel, setPanel] = useState(null);
   const [libraryTarget, setLibraryTarget] = useState(null);
   const [menu, setMenu] = useState(null);
@@ -152,87 +112,25 @@ export default function Editor({ doc, query }) {
   const [minimap, setMinimap] = useState(prefs.get('canvas.minimap', false));
   const [enhancing, setEnhancing] = useState(false);
   const [histTick, setHistTick] = useState(0);
-  const [dirtyTick, setDirtyTick] = useState(0);
   const wrapper = useRef(null);
   const addBtn = useRef(null);
   const nodesRef = useRef(nodes); nodesRef.current = nodes;
   const edgesRef = useRef(edges); edgesRef.current = edges;
   const nameRef = useRef(name); nameRef.current = name;
-  const dirtyRef = useRef(false);
   const clipboardRef = useRef(null);
   const mouseRef = useRef({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
   const hist = useRef({ past: [], future: [] });
 
   // ------------------------------------------------------------ autosave
-  // Saves run one after the other and carry the version they replace (baseUpdatedAt): the server answers 409
-  // when another tab saved in between, instead of silently overwriting that work.
-  const baseRef = useRef(doc.updatedAt);
-  const queueRef = useRef(Promise.resolve());
-  const inFlight = useRef(0);
-  const forceRef = useRef(false);
-  const conflictOpen = useRef(false);
-  const markDirty = useCallback(() => { dirtyRef.current = true; setDirtyTick((t) => t + 1); }, []);
-  const onConflict = useCallback(async () => {
-    if (conflictOpen.current) return;
-    conflictOpen.current = true; setSaveState('error');
-    const reload = await confirmDialog({ title: 'Canevas modifié ailleurs', message: 'Ce canevas a été enregistré depuis un autre onglet ou une autre fenêtre. Recharge pour retrouver cette version, ou garde la tienne (elle remplacera l’autre).', confirmLabel: 'Recharger', cancelLabel: 'Garder ma version', initialFocus: 'none' });
-    conflictOpen.current = false;
-    if (reload) { dirtyRef.current = false; window.location.reload(); return; }
-    forceRef.current = true; dirtyRef.current = true; markDirty();
-    saveRef.current?.(); // direct: the editor may already be closed (conflict on the save made when leaving)
-  }, [markDirty]);
-  const saveRef = useRef(null);
-  const retryRef = useRef({ timer: null, n: 0 });
-  const save = useCallback((opts = {}) => {
-    const run = async () => {
-      if (!dirtyRef.current || conflictOpen.current) return;
-      dirtyRef.current = false;
-      setSaveState('saving');
-      let viewport; try { viewport = rf.getViewport(); } catch { /* editor closed: keep the saved one */ }
-      const body = { name: nameRef.current, nodes: nodesRef.current.map(cleanNode), edges: edgesRef.current.map(cleanEdge), ...(viewport ? { viewport } : {}), cover: coverOf(nodesRef.current), ...(forceRef.current ? {} : { baseUpdatedAt: baseRef.current }) };
-      // keepalive (page closing) only works for small bodies: browsers refuse more than 64 KB.
-      const keepalive = !!opts.keepalive && JSON.stringify(body).length < 60000;
-      inFlight.current++;
-      try {
-        const r = await API.saveCanvas(doc.id, body, { keepalive });
-        baseRef.current = r.updatedAt; forceRef.current = false; retryRef.current.n = 0;
-        setSaveState(dirtyRef.current ? 'dirty' : 'saved');
-      } catch (e) {
-        dirtyRef.current = true;
-        if (e.status === 409) { onConflict(); return; }
-        setSaveState('error');
-        if (opts.keepalive) return;
-        const rt = retryRef.current; rt.n++;
-        if (rt.n === 1) toast(`Sauvegarde impossible : ${e.message} — nouvel essai automatique.`, 'error');
-        clearTimeout(rt.timer); // unsaved work is retried (server restarting, disk busy…), even after leaving the canvas
-        if (rt.n <= 12) rt.timer = setTimeout(() => { if (dirtyRef.current) saveRef.current?.(); }, Math.min(30000, 2000 * 2 ** Math.min(rt.n, 4)));
-      } finally { inFlight.current--; }
-    };
-    queueRef.current = queueRef.current.then(run, run);
-    return queueRef.current;
-  }, [doc.id, rf, onConflict]);
-  saveRef.current = save;
-  useEffect(() => {
-    if (!dirtyTick) return undefined;
-    setSaveState('dirty');
-    const t = setTimeout(save, 700);
-    return () => clearTimeout(t);
-  }, [dirtyTick, save]);
-  useEffect(() => {
-    // Closing or reloading the tab with unsaved work: try a last save and let the browser ask for confirmation.
-    const onUnload = (e) => {
-      if (!dirtyRef.current && !inFlight.current) return;
-      if (dirtyRef.current) save({ keepalive: true });
-      e.preventDefault(); e.returnValue = '';
-    };
-    window.addEventListener('beforeunload', onUnload);
-    // Leaving the canvas inside the app: the page stays alive, so a normal request finishes the save.
-    return () => { window.removeEventListener('beforeunload', onUnload); if (dirtyRef.current) save(); };
-  }, [save]);
+  const { saveState, markDirty } = useCanvasAutosave({
+    docId: doc.id,
+    initialUpdatedAt: doc.updatedAt,
+    rf,
+    getSnapshot: () => ({ name: nameRef.current, nodes: nodesRef.current.map(cleanNode), edges: edgesRef.current.map(cleanEdge), cover: coverOf(nodesRef.current) }),
+  });
 
   // ------------------------------------------------------------ undo / redo
   const snap = () => ({ at: Date.now(), nodes: nodesRef.current.map(cleanNode), edges: edgesRef.current.map(cleanEdge) });
-  const sameGraph = (a, b) => !!a && !!b && JSON.stringify([a.nodes, a.edges]) === JSON.stringify([b.nodes, b.edges]);
   const record = useCallback(() => {
     const h = hist.current; const s = snap();
     if (sameGraph(h.past[h.past.length - 1], s)) return;
@@ -283,12 +181,7 @@ export default function Editor({ doc, query }) {
   // First free spot near (x, y) for a w×h box, searching downwards (or rightwards) so new nodes never overlap.
   const freeSpot = (x, y, w = 340, h = 280, dir = 'down', extra = []) => {
     const rects = [...nodesRef.current.filter((n) => !n.parentId).map((n) => { const p = absPos(n); const s = nodeSize(n); return { x: p.x, y: p.y, w: s.w, h: s.h }; }), ...extra];
-    const hit = (px, py) => rects.some((r) => px < r.x + r.w + 40 && px + w + 40 > r.x && py < r.y + r.h + 40 && py + h + 40 > r.y);
-    for (let i = 0; i < 60; i++) {
-      const px = dir === 'right' ? x + i * 80 : x; const py = dir === 'down' ? y + i * 70 : y;
-      if (!hit(px, py)) return { x: px, y: py };
-    }
-    return { x, y };
+    return findFreeSpot(rects, x, y, w, h, dir);
   };
   const select = useCallback((id, withComposer) => {
     setNodes((ns) => ns.map((n) => (n.selected === (n.id === id) ? n : { ...n, selected: n.id === id })));
@@ -716,18 +609,7 @@ export default function Editor({ doc, query }) {
     rf.setCenter(p.x + sz.w / 2, p.y + sz.h / 2, { zoom: Math.max(0.6, rf.getZoom()), duration: 350 });
   }, [rf]);
 
-  function selectionWithChildren() {
-    const ns = nodesRef.current;
-    const ids = new Set(ns.filter((n) => n.selected).map((n) => n.id));
-    for (const n of ns) if (n.parentId && ids.has(n.parentId)) ids.add(n.id);
-    return ns.filter((n) => ids.has(n.id));
-  }
-  function copyData() {
-    const sel = selectionWithChildren();
-    if (!sel.length) return null;
-    const ids = new Set(sel.map((n) => n.id));
-    return { fkmCanvas: 1, nodes: sel.map(cleanNode), edges: edgesRef.current.filter((e) => ids.has(e.source) && ids.has(e.target)).map(cleanEdge), incoming: edgesRef.current.filter((e) => !ids.has(e.source) && ids.has(e.target)).map(cleanEdge) };
-  }
+  const copyData = () => copyGraphData(nodesRef.current, edgesRef.current);
   function pasteData(data, at) {
     if (!data?.nodes?.length) return;
     record();
